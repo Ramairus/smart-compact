@@ -6,15 +6,17 @@ import type { Brief, Grant, PendingCompact, SkillChoices } from '../types'
 const PLUGIN = 'smart-compact'
 const COMPACT_TOOL = `mcp__${PLUGIN}__compact`
 
-// Grants by agent loop: MAIN for the main conversation, a subagent's under its agentId.
-const grants = atom({ plugin: 'smart-compact', key: 'grants' } as const, {} as Record<string, Grant>)
+// Kept by agent loop: MAIN for the main conversation, a subagent's under its agentId.
 const MAIN = ''
-const brief = atom({ plugin: 'smart-compact', key: 'brief' } as const, null as Brief | null)
+const grants = atom({ plugin: 'smart-compact', key: 'grants' } as const, {} as Record<string, Grant>)
+const briefs = atom({ plugin: 'smart-compact', key: 'briefs' } as const, {} as Record<string, Brief>)
+// Skills each loop loaded, and its tool calls since its brief was last saved.
+const loaded = atom({ plugin: 'smart-compact', key: 'loaded' } as const, {} as Record<string, string[]>)
+const calls = atom({ plugin: 'smart-compact', key: 'calls' } as const, {} as Record<string, number>)
+// Skills a subagent's Skill call is loading now, so skill.prompt knows which loop loads them.
+const loading = atom({ plugin: 'smart-compact', key: 'loading' } as const, {} as Record<string, string>)
 const pending = atom({ plugin: 'smart-compact', key: 'pending' } as const, null as PendingCompact | null)
-const skills = atom({ plugin: 'smart-compact', key: 'skills' } as const, [] as string[])
 const turns = atom({ plugin: 'smart-compact', key: 'turns' } as const, 0)
-// Main-loop tool calls since the brief was last saved.
-const sinceBrief = atom({ plugin: 'smart-compact', key: 'sinceBrief' } as const, 0)
 // The full text each of our tool rows shows under ctrl+o, by tool_use_id.
 const shown = atom({ plugin: 'smart-compact', key: 'shown' } as const, {} as Record<string, string>)
 // The session's copy of this project's skill choices kept in $.store, for the pane.
@@ -152,20 +154,48 @@ export function grantMode(held: Grant): string {
   return `${PLUGIN}: ${grantLabel(held)}`
 }
 
+// A map kept by loop with one loop's entry set, or removed when `value` is null.
+function withLoop<T>(map: Record<string, T>, agentId: string | undefined, value: T | null): Record<string, T> {
+  const key = agentId ?? MAIN
+  const { [key]: _, ...rest } = map
+  return value === null ? rest : { ...rest, [key]: value }
+}
+
 async function grantOf($: EngineInterface, agentId?: string): Promise<Grant | null> {
   return (await read($, grants))[agentId ?? MAIN] ?? null
 }
 
 async function setGrant($: EngineInterface, next: Grant | null, agentId?: string) {
-  const key = agentId ?? MAIN
-  await update($, grants, map => {
-    const { [key]: _, ...rest } = map
-    return next ? { ...rest, [key]: next } : rest
-  })
+  await update($, grants, map => withLoop(map, agentId, next))
 }
 
-async function noteSkill($: EngineInterface, skill: string) {
-  await update($, skills, list => (list.includes(skill) ? list : [...list, skill]))
+async function briefOf($: EngineInterface, agentId?: string): Promise<Brief | null> {
+  return (await read($, briefs))[agentId ?? MAIN] ?? null
+}
+
+async function saveBrief($: EngineInterface, instructions: string, agentId?: string) {
+  const turn = await read($, turns)
+  await update($, briefs, map => withLoop(map, agentId, { instructions, turn }))
+  await setCalls($, 0, agentId)
+}
+
+async function callsOf($: EngineInterface, agentId?: string): Promise<number> {
+  return (await read($, calls))[agentId ?? MAIN] ?? 0
+}
+
+async function setCalls($: EngineInterface, count: number, agentId?: string) {
+  await update($, calls, map => withLoop(map, agentId, count))
+}
+
+async function skillsOf($: EngineInterface, agentId?: string): Promise<string[]> {
+  return (await read($, loaded))[agentId ?? MAIN] ?? []
+}
+
+async function noteSkill($: EngineInterface, skill: string, agentId?: string) {
+  await update($, loaded, map => {
+    const list = map[agentId ?? MAIN] ?? []
+    return list.includes(skill) ? map : withLoop(map, agentId, [...list, skill])
+  })
 }
 
 type SkillGrant = { outcome: 'granted' | 'renewed' | 'kept'; grant: Grant } | { refused: string }
@@ -213,13 +243,11 @@ async function grantForSkill(
   return { outcome: action === 'grant' ? 'granted' : 'renewed', grant: granted }
 }
 
-// Why compact and set_compact_brief refuse in a subagent: the plugin can compact only the
-// main conversation, and the brief is that conversation's.
+// Why compact refuses in a subagent: the engine lets a plugin compact only the main
+// conversation. A subagent's own autocompact still carries its brief.
 export const SUBAGENT_COMPACT =
-  'compact runs on the main conversation only, never a subagent\'s. A subagent is compacted by autocompact; ' +
-  'put what must survive in files or in your final report.'
-export const SUBAGENT_BRIEF =
-  "The brief belongs to the main conversation; a subagent's would overwrite it. Put what must survive in files or in your final report."
+  "compact runs on the main conversation only; a subagent's conversation is compacted by autocompact alone. " +
+  'Save your task state with set_compact_brief: your autocompact keeps it. Put results in files or your final report.'
 
 // The first line of a long input, cut short for the tool row.
 export function clip(text: string, max = 48): string {
@@ -281,20 +309,26 @@ async function grantStands(
   return parseVerdict(reply.text)
 }
 
-async function afterCompaction($: EngineInterface) {
-  await update($, sinceBrief, () => 0)
-  const loaded = await read($, skills)
+// The note the compacted loop reads next: the main conversation's, or a subagent's own.
+async function afterCompaction($: EngineInterface, agentId?: string) {
+  await setCalls($, 0, agentId)
+  const skills = await skillsOf($, agentId)
   const note = [
     'The conversation was just compacted.',
-    'CLAUDE.md is reloaded automatically.',
-    loaded.length
-      ? `Skills loaded before compaction: ${loaded.join(', ')}. Re-invoke any you still need with the Skill tool before continuing work that depends on them.`
+    agentId ? '' : 'CLAUDE.md is reloaded automatically.',
+    skills.length
+      ? `Skills loaded before compaction: ${skills.join(', ')}. Re-invoke any you still need with the Skill tool before continuing work that depends on them.`
       : '',
-    (await grantOf($)) ? 'A compact grant is active: refresh the task brief with set_compact_brief once you are oriented.' : '',
+    (await grantOf($, agentId)) || (await briefOf($, agentId))
+      ? 'Refresh the task brief with set_compact_brief once you are oriented.'
+      : '',
   ]
     .filter(Boolean)
     .join(' ')
-  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: note }] } })
+  // A loop that ended meanwhile refuses the row; the compaction stands either way.
+  await $.session
+    .append({ message: { type: 'user', content: [{ type: 'text', text: note }] }, agentId })
+    .catch(error => $.ui.log(`${PLUGIN}: post-compaction note failed: ${String(error)}`))
 }
 
 function runPending($: EngineInterface, job: PendingCompact, attempt = 0) {
@@ -370,7 +404,8 @@ export const register: Register = (on, options) => {
         'Compacts this conversation once the current turn ends, like /compact <instructions>. ' +
         'Load the smart-compact skill first for the rules. Runs without asking only while a grant is active ' +
         'and still judged to cover the current work; otherwise the permission mode decides (the auto-mode ' +
-        'classifier, or the user). With `resume`, a prompt continuing the work is submitted after compaction.',
+        'classifier, or the user). With `resume`, a prompt continuing the work is submitted after compaction. ' +
+        'Main conversation only: a subagent keeps a brief with set_compact_brief for its autocompact instead.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -386,7 +421,8 @@ export const register: Register = (on, options) => {
       name: 'set_compact_brief',
       description:
         'Saves what any later compaction must keep (task, progress, decisions, next step), without compacting. ' +
-        'Used by autocompact, which can run mid-turn, and by /compact. Replace it whenever a step finishes or a decision is made.',
+        'Used by autocompact, which can run mid-turn, and by /compact. Replace it whenever a step finishes or a decision is made. ' +
+        "A subagent's brief is its own, kept by its own autocompact.",
       inputSchema: {
         type: 'object',
         properties: { instructions: { ...STRING, description: 'The current task state, as for compact.' } },
@@ -462,13 +498,11 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: COMPACT_TOOL }, async ($, e) => {
     const input = e as unknown as { instructions: string; reason: string; resume?: string }
     const job: PendingCompact = {
-      instructions: composeInstructions(await readRules($), await read($, skills), input.instructions),
+      instructions: composeInstructions(await readRules($), await skillsOf($), input.instructions),
       resume: input.resume,
     }
     await update($, pending, () => job)
-    const turn = await read($, turns)
-    await update($, brief, () => ({ instructions: input.instructions, turn }))
-    await update($, sinceBrief, () => 0)
+    await saveBrief($, input.instructions)
     await remember($, e.tool_use_id, `Compaction queued · ${SHOW}`)
     return {
       result:
@@ -478,13 +512,14 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: `mcp__${PLUGIN}__set_compact_brief` }, async ($, e) => {
-    if (e.agentId) return { deny: SUBAGENT_BRIEF }
     const { instructions } = e as unknown as { instructions: string }
-    const turn = await read($, turns)
-    await update($, brief, () => ({ instructions, turn }))
-    await update($, sinceBrief, () => 0)
-    await remember($, e.tool_use_id, `Brief saved · ${SHOW}`)
-    return { result: 'Brief saved. The next compaction keeps it, including an autocompact mid-turn.' }
+    await saveBrief($, instructions, e.agentId)
+    await remember($, e.tool_use_id, e.agentId ? 'Subagent brief saved' : `Brief saved · ${SHOW}`)
+    return {
+      result: e.agentId
+        ? 'Brief saved as this subagent\'s own. Your next autocompact keeps it.'
+        : 'Brief saved. The next compaction keeps it, including an autocompact mid-turn.',
+    }
   })
 
   on('tool.call', { tool: `mcp__${PLUGIN}__request_grant` }, async ($, e) => {
@@ -493,10 +528,10 @@ export const register: Register = (on, options) => {
     const canAsk = ask !== false && !e.agentId
     if (skill) {
       // Where skill.prompt passes over this plugin, Claude passes the skill's request line on here.
-      const known = (await read($, skills)).includes(skill) || (await read($, invoked)).includes(skill)
+      const known = (await skillsOf($, e.agentId)).includes(skill) || (await read($, invoked)).includes(skill)
       const got = await grantForSkill($, skill, scope, { canAsk, trustAlways: known, agentId: e.agentId })
       if ('refused' in got) return { deny: `Not granted: ${got.refused}.` }
-      await update($, sinceBrief, () => 0)
+      await setCalls($, 0, e.agentId)
       await remember($, e.tool_use_id, `Grant active · ${SHOW}`)
       return {
         result:
@@ -528,7 +563,7 @@ export const register: Register = (on, options) => {
     if (answer !== 'Allow') return { deny: `Not granted. The user answered: ${answer}` }
     const held: Grant = { scope, label, source: 'user', turn: await read($, turns) }
     await setGrant($, held)
-    await update($, sinceBrief, () => 0)
+    await setCalls($, 0)
     await remember($, e.tool_use_id, `Grant active · ${SHOW}`)
     return { result: `Compact grant active: ${grantLabel(held)}. Keep the task brief current with set_compact_brief.` }
   })
@@ -539,11 +574,17 @@ export const register: Register = (on, options) => {
   })
 
   // Skills loaded through the Skill tool are recorded here as well: where an organization
-  // manages Claude Code, skill.prompt passes over this plugin and records nothing.
+  // manages Claude Code, skill.prompt passes over this plugin and records nothing. A
+  // subagent's load is marked while it runs, since skill.prompt does not say which loop loads.
   on('tool.call', { tool: 'Skill' }, async ($, e, next) => {
-    const out = await next(e)
-    if (out.deny === undefined) await noteSkill($, e.skill)
-    return out
+    if (e.agentId) await update($, loading, map => ({ ...map, [e.skill]: e.agentId! }))
+    try {
+      const out = await next(e)
+      if (out.deny === undefined) await noteSkill($, e.skill, e.agentId)
+      return out
+    } finally {
+      if (e.agentId) await update($, loading, ({ [e.skill]: _, ...rest }) => rest)
+    }
   }).catch(($, e, next) => next(e))
 
   on('command.run', async ($, e, next) => {
@@ -560,20 +601,17 @@ export const register: Register = (on, options) => {
     return out
   }).catch(($, e, next) => next(e))
 
-  // While a grant is active or a brief is saved, every briefEvery main-loop tool calls the model
-  // gets a reminder, which the user never sees, to bring its brief up to date.
+  // While a loop holds a grant or a brief, every briefEvery of its tool calls its model gets a
+  // reminder, which the user never sees, to bring its brief up to date.
   on('tool.call', async ($, e, next) => {
     const out = await next(e)
-    if (briefEvery <= 0 || e.agentId || out.deny !== undefined || e.tool.startsWith(`mcp__${PLUGIN}__`)) return out
-    const saved = await read($, brief)
-    if (!saved && !(await grantOf($))) return out
-    const calls = (await read($, sinceBrief)) + 1
-    if (calls < briefEvery) {
-      await update($, sinceBrief, () => calls)
-      return out
-    }
-    await update($, sinceBrief, () => 0)
-    return { ...out, context: [...(out.context ?? []), briefReminder(calls, saved !== null)] }
+    if (briefEvery <= 0 || out.deny !== undefined || e.tool.startsWith(`mcp__${PLUGIN}__`)) return out
+    const saved = await briefOf($, e.agentId)
+    if (!saved && !(await grantOf($, e.agentId))) return out
+    const count = (await callsOf($, e.agentId)) + 1
+    await setCalls($, count < briefEvery ? count : 0, e.agentId)
+    if (count < briefEvery) return out
+    return { ...out, context: [...(out.context ?? []), briefReminder(count, saved !== null)] }
   }).catch(($, e, next) => next(e))
 
   // Reading the grant while drawing redraws the footer whenever it changes.
@@ -606,7 +644,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: BRIEF_COMMAND }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
-    const [saved, held, now] = [await read($, brief), (await read($, grants))[MAIN], await read($, turns)]
+    const [saved, held, now] = [await briefOf($), await grantOf($), await read($, turns)]
     const { always, never } = await read($, choices)
     // Forgetting a skill's "Always" also ends the grant that skill holds now.
     const forget = async (skill: string) => {
@@ -651,13 +689,15 @@ export const register: Register = (on, options) => {
 
   on('skill.prompt', async ($, e, next) => {
     const out = await next(e)
-    await noteSkill($, e.skill)
+    // A load in a subagent grants that subagent alone, and never asks.
+    const agentId = (await read($, loading))[e.skill]
+    await noteSkill($, e.skill, agentId)
     // The plugin reads the request line itself, so it never depends on the model calling request_grant.
     const request = parseGrantRequest(out.text)
     const preApproved = SKILL_PERMISSION.test(out.text)
     if (!request && !preApproved) return out
     const text = request?.text ?? out.text
-    const got = await grantForSkill($, e.skill, request?.context ?? '', { canAsk: true, trustAlways: true, preApproved })
+    const got = await grantForSkill($, e.skill, request?.context ?? '', { canAsk: !agentId, trustAlways: true, preApproved, agentId })
     if ('refused' in got || got.outcome === 'kept') return { text }
     return {
       text: `${text.trimEnd()}\n\n[smart-compact] A compact grant covers this skill's work. Keep a task brief with set_compact_brief.`,
@@ -678,19 +718,21 @@ export const register: Register = (on, options) => {
   })
 
   // Manual /compact and autocompact (which can run mid-turn) get the same rules and Claude's
-  // latest brief; plugin compactions already carry fresh instructions.
+  // latest brief; plugin compactions already carry fresh instructions. A subagent's own
+  // autocompact gets the rules with that subagent's brief and skills.
   on('session.compact', async ($, e, next) => {
-    if (e.agentId || e.trigger === 'plugin') return next(e)
-    const saved = briefSection(await read($, brief), await read($, turns))
+    if (e.trigger === 'plugin') return next(e)
+    const saved = briefSection(await briefOf($, e.agentId), await read($, turns))
     const instructions = composeInstructions(
       await readRules($),
-      await read($, skills),
+      await skillsOf($, e.agentId),
       [saved, e.instructions].filter(Boolean).join('\n\n'),
     )
     const out = await next({ ...e, instructions })
     if (out.skip === undefined && e.trigger !== 'precompute') {
-      if (e.trigger === 'auto') $.ui.toast(saved ? "Auto-compacted with Claude's task brief" : 'Auto-compacted (no task brief saved)')
-      await afterCompaction($)
+      if (e.trigger === 'auto' && !e.agentId)
+        $.ui.toast(saved ? "Auto-compacted with Claude's task brief" : 'Auto-compacted (no task brief saved)')
+      await afterCompaction($, e.agentId)
     }
     return out
   }).catch(($, e, next) => next(e))

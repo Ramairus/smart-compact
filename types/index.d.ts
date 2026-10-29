@@ -14,11 +14,12 @@ declare module 'claude-code' {
   interface PluginState {
     'smart-compact': {
       grants: Record<string, Grant>
-      brief: Brief | null
+      briefs: Record<string, Brief>
+      loaded: Record<string, string[]>
+      calls: Record<string, number>
+      loading: Record<string, string>
       pending: PendingCompact | null
-      skills: string[]
       turns: number
-      sinceBrief: number
       shown: Record<string, string>
       choices: SkillChoices
       invoked: string[]

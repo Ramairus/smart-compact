@@ -120,9 +120,10 @@ When you write or edit a skill, consider whether its work fits (see "Where smart
 
 ## Subagents
 
+- A subagent's autocompact gets the "Always keep" rules like the main conversation's. On a long task, keep your own brief with `set_compact_brief`: it is the subagent's, separate from the main conversation's, and only your autocompact uses it. The brief reminders count your own tool calls.
+- `compact` refuses in a subagent: the plugin can compact only the main conversation. Autocompact alone compacts a subagent, so the brief is how your task state survives it. Results still belong in files or the final report.
 - A subagent starts with its own copy of the grant held by whoever started it. Releasing one leaves the other.
-- `compact` and `set_compact_brief` refuse in a subagent: the plugin can compact only the main conversation. Put what must survive in files or in the final report.
-- A subagent never asks the user: `request_grant` there only reports the grant it already holds, or applies a saved "Always".
+- A subagent never asks the user: `request_grant` there, or a skill's request line when you load the skill, only reports the grant you already hold, or applies a saved "Always".
 
 ## The task brief
 

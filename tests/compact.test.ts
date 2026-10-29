@@ -77,7 +77,8 @@ const TURN = { answer: '', durationMs: 0, isAborted: false, turnId: 't', reason:
 
 // Answers the events the plugin passes down, as the engine would, and the judge with `verdict`.
 function engine(on: On, verdict?: string, stored: Record<string, unknown> = {}, root = 'C:\\work\\proj') {
-  const forks = { count: 0 }
+  // `appended`: the loop each appended row went to, undefined for main.
+  const forks = { count: 0, appended: [] as (string | undefined)[] }
   mock.store(on, stored)
   on('session.root', () => ({ value: root }))
   on('tool.check', () => ({ decision: 'ask' as const }))
@@ -87,7 +88,7 @@ function engine(on: On, verdict?: string, stored: Record<string, unknown> = {}, 
   on('fs.read', () => ({ deny: 'no rules file in tests' }))
   on('ui.toast', () => ({ value: undefined }))
   on('ui.open', () => ({ value: { isPlaced: true as const } }))
-  on('session.append', (_$, e) => ({ message: e.message, uuid: 'u' }))
+  on('session.append', (_$, e, next) => (forks.appended.push(e.agentId), next(e)))
   on('model.fork', () => {
     forks.count++
     return {
@@ -487,10 +488,81 @@ test('a subagent with nothing to inherit is refused without a dialog', async ($,
   expect(asked.count).toBe(0)
 })
 
-test('a subagent cannot compact the main conversation or overwrite its brief', { options: { grantCheck: 'trust' } }, async ($, on) => {
+test('a subagent cannot compact the main conversation', { options: { grantCheck: 'trust' } }, async ($, on) => {
   engine(on)
   tools(on)
   await $.tool.call(REQUEST)
   expect((await $.tool.check({ ...COMPACT, agentId: 'sub1' })).decision).toBe('deny')
-  expect((await $.tool.call({ tool: 'mcp__smart-compact__set_compact_brief', instructions: 'x', agentId: 'sub1' })).deny).toBeDefined()
+})
+
+const SET_BRIEF = 'mcp__smart-compact__set_compact_brief'
+const MESSAGES = [{ role: 'user' as const, text: 'Work.', toolUses: [] }]
+
+test("each loop's autocompact carries its own brief and skills", async ($, on) => {
+  engine(on)
+  tools(on)
+  const seen: Record<string, string> = {}
+  on('session.compact', (_$, e) => ((seen[e.agentId ?? 'main'] = e.instructions ?? ''), { skip: 'test' }))
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Main: bundle 3 of 7.' })
+  await $.tool.call({ tool: 'Skill', skill: 'code-standards' })
+  expect((await $.tool.call({ tool: SET_BRIEF, instructions: 'Sub: scan module A.', agentId: 'sub1' })).result).toContain("subagent's own")
+  await $.tool.call({ tool: 'Skill', skill: 'module-scan', agentId: 'sub1' })
+  await $.session.compact({ trigger: 'auto', agentId: 'sub1', messages: MESSAGES })
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+  expect(seen.sub1).toContain('Sub: scan module A.')
+  expect(seen.sub1).toContain('module-scan')
+  expect(seen.sub1).not.toContain('Main:')
+  expect(seen.sub1).not.toContain('code-standards')
+  expect(seen.main).toContain('Main: bundle 3 of 7.')
+  expect(seen.main).not.toContain('Sub:')
+  expect(seen.main).not.toContain('module-scan')
+})
+
+test("a subagent's compaction note goes to its own conversation", async ($, on) => {
+  const { appended } = engine(on)
+  on('session.compact', () => ({ messages: MESSAGES }))
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Sub: scan module A.', agentId: 'sub1' })
+  await $.session.compact({ trigger: 'auto', agentId: 'sub1', messages: MESSAGES })
+  expect(appended).toEqual(['sub1'])
+})
+
+// Answers the Skill tool by expanding `skill`'s prompt, as the engine does, and counts dialogs.
+function skillTool($: { skill: { prompt: (s: { skill: string; text: string }) => Promise<unknown> } }, on: On, skill: { skill: string; text: string }) {
+  const asked = { count: 0 }
+  on('tool.call', async (_$, e) => {
+    if (e.tool === 'Skill') return (await $.skill.prompt(skill), { result: 'Launching skill' }) as never
+    if (e.tool !== 'AskUserQuestion') return { deny: 'unexpected' }
+    asked.count++
+    return { result: { questions: e.questions, answers: { [e.questions[0]!.question]: 'Allow' } } }
+  })
+  return asked
+}
+
+test("a skill loaded in a subagent grants that subagent alone, without a dialog", { options: { grantCheck: 'trust' } }, async ($, on) => {
+  engine(on, undefined, { 'skills:c:/work/proj': { always: ['bundle-audit'], never: [] } })
+  const asked = skillTool($, on, ASKING_SKILL)
+  await $.tool.call({ tool: 'Skill', skill: 'bundle-audit', agentId: 'sub1' })
+  expect(asked.count).toBe(0)
+  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await $.tool.call({ ...REQUEST, agentId: 'sub1' })).result).toContain('already active')
+})
+
+test('a skill loaded in a subagent with no saved Always asks no one', async ($, on) => {
+  engine(on)
+  const asked = skillTool($, on, ASKING_SKILL)
+  await $.tool.call({ tool: 'Skill', skill: 'bundle-audit', agentId: 'sub1' })
+  expect(asked.count).toBe(0)
+  await $.tool.call({ tool: 'Skill', skill: 'bundle-audit' })
+  expect(asked.count).toBe(1)
+})
+
+test("a subagent is reminded about its own brief, apart from main's count", { options: { briefReminderCalls: 2 } }, async ($, on) => {
+  engine(on)
+  on('tool.call', (_$, e) => (e.tool === 'Read' ? { result: 'file' } : { deny: 'unexpected' }))
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Main step 1.' })
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Sub step 1.', agentId: 'sub1' })
+  expect((await $.tool.call(READ)).context).toBeUndefined()
+  expect((await $.tool.call({ ...READ, agentId: 'sub1' })).context).toBeUndefined()
+  expect((await $.tool.call({ ...READ, agentId: 'sub1' })).context?.[0]).toContain('saved 2 tool calls ago')
+  expect((await $.tool.call(READ)).context?.[0]).toContain('saved 2 tool calls ago')
 })
