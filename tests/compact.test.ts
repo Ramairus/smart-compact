@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { On, PromptOrigin } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
@@ -6,11 +6,14 @@ import {
   briefSection,
   clip,
   composeInstructions,
+  elapsed,
+  firingNote,
   grantLabel,
   grantMode,
   kTokens,
   parseVerdict,
   parseGrantRequest,
+  quietPrompt,
   shortInput,
   skillGrantAction,
   choicesKey,
@@ -565,4 +568,89 @@ test("a subagent is reminded about its own brief, apart from main's count", { op
   expect((await $.tool.call({ ...READ, agentId: 'sub1' })).context).toBeUndefined()
   expect((await $.tool.call({ ...READ, agentId: 'sub1' })).context?.[0]).toContain('saved 2 tool calls ago')
   expect((await $.tool.call(READ)).context?.[0]).toContain('saved 2 tool calls ago')
+})
+
+test('the first firing of a scheduled prompt says so and asks for a next step', () => {
+  const note = firingNote(1, undefined, { at: 0, turn: 3, compactions: 0 }, null, [])
+  expect(note).toContain('First firing')
+  expect(note).toContain('No next step is saved')
+})
+
+test('a later firing says how long ago, what was compacted and the next step', () => {
+  const last = { count: 2, at: 0, turn: 4, compactions: 1 }
+  const brief = { instructions: 'Watch CI.', turn: 5, next: 'check CI on #42' }
+  const note = firingNote(3, last, { at: 12 * 60_000, turn: 6, compactions: 2 }, brief, ['ci-watch'])
+  expect(note).toContain('Firing 3 of this scheduled prompt this session; the last was 12 min ago.')
+  expect(note).toContain('compacted since the last firing. Load again any of these skills you still need: ci-watch.')
+  expect(note).toContain('Next step you saved (1 turn ago): check CI on #42')
+  expect(note).not.toContain('before the last firing')
+})
+
+test('a next step saved before the last firing is flagged', () => {
+  const last = { count: 1, at: 0, turn: 4, compactions: 0 }
+  const brief = { instructions: 'Watch CI.', turn: 2, next: 'check CI on #42' }
+  const note = firingNote(2, last, { at: 60_000, turn: 5, compactions: 0 }, brief, [])
+  expect(note).toContain('(3 turns ago, before the last firing: check it still holds)')
+  expect(note).not.toContain('compacted')
+})
+
+test('elapsed time reads in minutes and hours', () => {
+  expect(elapsed(20_000)).toBe('under a minute')
+  expect(elapsed(5 * 60_000)).toBe('5 min')
+  expect(elapsed(60 * 60_000)).toBe('1 h')
+  expect(elapsed(95 * 60_000)).toBe('1 h 35 min')
+})
+
+test('only scheduled prompts and our own resume are quieted', () => {
+  expect(quietPrompt({ kind: 'scheduled-trigger' }, '/loop check the deploy')).toBe(
+    'Scheduled prompt · /loop check the deploy · ctrl+o to show',
+  )
+  expect(quietPrompt({ kind: 'plugin', name: 'smart-compact' }, 'Continue after compaction: AS.2')).toBe(
+    'Resumed after compaction · ctrl+o to show',
+  )
+  expect(quietPrompt({ kind: 'plugin', name: 'other' }, 'hi')).toBeUndefined()
+  expect(quietPrompt({ kind: 'composer' }, 'hi')).toBeUndefined()
+})
+
+const ROW = (origin: PromptOrigin, isExpanded: boolean) =>
+  ({ component: 'UserMessage', props: { text: '/loop check the deploy and report', origin, isExpanded } }) as const
+
+test('a scheduled prompt row is one line until ctrl+o', async ($, on) => {
+  engine(on)
+  // Draws the row's text, as the engine would.
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, (e.props as { text: string }).text)
+  })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    let ui = await $.ui.mount({ plugin: 'smart-compact', surface, ...ROW({ kind: 'scheduled-trigger' }, false) })
+    expect(await ui.find({ text: /Scheduled prompt · .* · ctrl\+o to show/ })).toBeDefined()
+    await ui.unmount()
+    ui = await $.ui.mount({ plugin: 'smart-compact', surface, ...ROW({ kind: 'scheduled-trigger' }, true) })
+    expect(await ui.find({ text: /Scheduled prompt/ })).toBeUndefined()
+    expect(await ui.find({ text: /check the deploy and report/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('the brief keeps its next step for autocompact', async ($, on) => {
+  engine(on)
+  let seen = ''
+  on('session.compact', (_$, e) => ((seen = e.instructions ?? ''), { skip: 'test' }))
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Watching CI.', next: 'check CI on #42' })
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+  expect(seen).toContain('Watching CI.\nNext step: check CI on #42')
+})
+
+test("compact's resume becomes the next step, and without one the saved step stands", async ($, on) => {
+  engine(on)
+  let seen = ''
+  on('session.compact', (_$, e) => ((seen = e.instructions ?? ''), { skip: 'test' }))
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Step 1.', next: 'step 2' })
+  await $.tool.call({ tool: COMPACT.tool, instructions: 'Step 1 done.', reason: 'done' })
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  expect(seen).toContain('Next step: step 2')
+  await $.tool.call({ tool: COMPACT.tool, instructions: 'Step 2 done.', reason: 'done', resume: 'step 3' })
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  expect(seen).toContain('Next step: step 3')
 })

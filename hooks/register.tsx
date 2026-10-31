@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
 
-import type { Brief, Grant, PendingCompact, SkillChoices } from '../types'
+import type { Brief, Firing, Grant, PendingCompact, SkillChoices } from '../types'
 
 const PLUGIN = 'smart-compact'
 const COMPACT_TOOL = `mcp__${PLUGIN}__compact`
@@ -23,6 +23,9 @@ const shown = atom({ plugin: 'smart-compact', key: 'shown' } as const, {} as Rec
 const choices = atom({ plugin: 'smart-compact', key: 'choices' } as const, { always: [], never: [] } as SkillChoices)
 // Slash commands typed this session: a skill run as `/name` counts as loaded for request_grant.
 const invoked = atom({ plugin: 'smart-compact', key: 'invoked' } as const, [] as string[])
+// Scheduled prompts (/loop, scheduled tasks) by their text, and the main conversation's compactions.
+const firings = atom({ plugin: 'smart-compact', key: 'firings' } as const, {} as Record<string, Firing>)
+const compactions = atom({ plugin: 'smart-compact', key: 'compactions' } as const, 0)
 
 const SKILL_PERMISSION = /^\s*compact-permission:\s*granted\s*$/im
 const GRANT_REQUEST = /^[ \t]*SMART-COMPACT:REQUEST_GRANT[ \t]*:?[ \t]*(.*?)[ \t]*$/i
@@ -117,8 +120,56 @@ export function briefSection(saved: Brief | null, now: number): string {
   if (!saved?.instructions.trim()) return ''
   const age = now - saved.turn
   const when = age <= 0 ? 'this turn' : `${age} turn${age === 1 ? '' : 's'} ago`
-  return `Claude's task brief (written ${when}; newer conversation wins where they differ):\n${saved.instructions.trim()}`
+  const next = saved.next?.trim() ? `\nNext step: ${saved.next.trim()}` : ''
+  return `Claude's task brief (written ${when}; newer conversation wins where they differ):\n${saved.instructions.trim()}${next}`
 }
+
+const turnsAgo = (n: number) => (n <= 0 ? 'this turn' : `${n} turn${n === 1 ? '' : 's'} ago`)
+
+export function elapsed(ms: number): string {
+  const min = Math.round(ms / 60_000)
+  if (min < 1) return 'under a minute'
+  if (min < 60) return `${min} min`
+  const h = Math.floor(min / 60)
+  return min % 60 ? `${h} h ${min % 60} min` : `${h} h`
+}
+
+// What the model reads beside a scheduled prompt's firing: which firing this is, what changed
+// since the last one, and the next step Claude saved. `last` is undefined on the first firing.
+export function firingNote(
+  count: number,
+  last: Firing | undefined,
+  now: { at: number; turn: number; compactions: number },
+  brief: Brief | null,
+  skills: readonly string[],
+): string {
+  const lines = [
+    last
+      ? `[smart-compact] Firing ${count} of this scheduled prompt this session; the last was ${elapsed(now.at - last.at)} ago.`
+      : '[smart-compact] First firing of this scheduled prompt this session.',
+  ]
+  if (last && now.compactions > last.compactions)
+    lines.push(
+      'The conversation was compacted since the last firing.' +
+        (skills.length ? ` Load again any of these skills you still need: ${skills.join(', ')}.` : ''),
+    )
+  const next = brief?.next?.trim()
+  if (next) {
+    const stale = last && brief!.turn < last.turn ? ', before the last firing: check it still holds' : ''
+    lines.push(`Next step you saved (${turnsAgo(now.turn - brief!.turn)}${stale}): ${next}`)
+  } else
+    lines.push('No next step is saved. Before this firing ends, save one with set_compact_brief { next } so the next firing knows where to pick up.')
+  return lines.join('\n')
+}
+
+// The one line a prompt the plugin or a schedule sent shows until ctrl+o; undefined for others.
+export function quietPrompt(origin: PromptOrigin, text: string): string | undefined {
+  if (origin.kind === 'scheduled-trigger') return `Scheduled prompt · ${clip(text, 32)} · ctrl+o to show`
+  if (origin.kind === 'plugin' && origin.name === PLUGIN) return 'Resumed after compaction · ctrl+o to show'
+  return undefined
+}
+
+const FIRINGS_KEEP = 20
 
 export type Verdict = { valid: boolean; why: string }
 
@@ -173,9 +224,9 @@ async function briefOf($: EngineInterface, agentId?: string): Promise<Brief | nu
   return (await read($, briefs))[agentId ?? MAIN] ?? null
 }
 
-async function saveBrief($: EngineInterface, instructions: string, agentId?: string) {
+async function saveBrief($: EngineInterface, instructions: string, agentId?: string, next?: string) {
   const turn = await read($, turns)
-  await update($, briefs, map => withLoop(map, agentId, { instructions, turn }))
+  await update($, briefs, map => withLoop(map, agentId, next?.trim() ? { instructions, turn, next } : { instructions, turn }))
   await setCalls($, 0, agentId)
 }
 
@@ -312,6 +363,7 @@ async function grantStands(
 // The note the compacted loop reads next: the main conversation's, or a subagent's own.
 async function afterCompaction($: EngineInterface, agentId?: string) {
   await setCalls($, 0, agentId)
+  if (!agentId) await update($, compactions, n => n + 1)
   const skills = await skillsOf($, agentId)
   const note = [
     'The conversation was just compacted.',
@@ -425,7 +477,15 @@ export const register: Register = (on, options) => {
         "A subagent's brief is its own, kept by its own autocompact.",
       inputSchema: {
         type: 'object',
-        properties: { instructions: { ...STRING, description: 'The current task state, as for compact.' } },
+        properties: {
+          instructions: { ...STRING, description: 'The current task state, as for compact.' },
+          next: {
+            ...STRING,
+            description:
+              'Optional. One line: what the next scheduled firing (/loop, a scheduled task) should start with. ' +
+              'Each firing shows it to you beside the original prompt. Left out, no next step is kept.',
+          },
+        },
         required: ['instructions'],
       },
       isDeferred: false,
@@ -502,7 +562,8 @@ export const register: Register = (on, options) => {
       resume: input.resume,
     }
     await update($, pending, () => job)
-    await saveBrief($, input.instructions)
+    // The resume prompt is the next step too; without one, the next step saved before stands.
+    await saveBrief($, input.instructions, undefined, input.resume ?? (await briefOf($))?.next)
     await remember($, e.tool_use_id, `Compaction queued · ${SHOW}`)
     return {
       result:
@@ -512,8 +573,8 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: `mcp__${PLUGIN}__set_compact_brief` }, async ($, e) => {
-    const { instructions } = e as unknown as { instructions: string }
-    await saveBrief($, instructions, e.agentId)
+    const { instructions, next } = e as unknown as { instructions: string; next?: string }
+    await saveBrief($, instructions, e.agentId, next)
     await remember($, e.tool_use_id, e.agentId ? 'Subagent brief saved' : `Brief saved · ${SHOW}`)
     return {
       result: e.agentId
@@ -631,6 +692,27 @@ export const register: Register = (on, options) => {
     const text = (await read($, shown))[e.props.tool_use_id]
     const output = text === undefined ? undefined : withDisplayText(e.props.output, text)
     return output === undefined ? next(e) : next({ ...e, props: { ...e.props, output } })
+  }).catch(($, e, next) => next(e))
+
+  // A scheduled prompt fires its original text every time. The text goes on unchanged, since
+  // /loop re-enters through it, and the model reads beside it where the work stands.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind !== 'scheduled-trigger') return next(e)
+    const now = { at: await $.clock.now(), turn: await read($, turns), compactions: await read($, compactions) }
+    const last = (await read($, firings))[e.text]
+    const count = (last?.count ?? 0) + 1
+    const note = firingNote(count, last, now, await briefOf($), await skillsOf($))
+    await update($, firings, map => {
+      const { [e.text]: _, ...rest } = map
+      return Object.fromEntries([...Object.entries(rest), [e.text, { count, ...now }]].slice(-FIRINGS_KEEP))
+    })
+    return next({ ...e, context: [...(e.context ?? []), note] })
+  }).catch(($, e, next) => next(e))
+
+  // Scheduled prompts and the resume after a compaction show as one line; ctrl+o shows them whole.
+  on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
+    const text = e.props.isExpanded ? undefined : quietPrompt(e.props.origin, e.props.text)
+    return text === undefined ? next(e) : next({ ...e, props: { ...e.props, text } })
   }).catch(($, e, next) => next(e))
 
   // A pane, not command output: the model reads a command's text, and the brief is already its own.

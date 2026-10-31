@@ -8,7 +8,7 @@ description: How to use the smart-compact tools well, and how to build them into
 The `smart-compact` plugin gives Claude four tools:
 
 - `mcp__smart-compact__compact { instructions, reason, resume? }` queues a compaction. It runs after the current turn ends, never mid-turn. With `resume`, the plugin submits a prompt after compaction so the work continues by itself.
-- `mcp__smart-compact__set_compact_brief { instructions }` saves what any later compaction must keep, without compacting. Autocompact, which can run mid-turn, and `/compact` both use it.
+- `mcp__smart-compact__set_compact_brief { instructions, next? }` saves what any later compaction must keep, without compacting. Autocompact, which can run mid-turn, and `/compact` both use it. `next` is one line: what the next scheduled firing should start with (see "Scheduled prompts").
 - `mcp__smart-compact__request_grant { scope, label, skill?, ask? }` asks for permission to compact without asking, until the grant is released. `label` is three or four words naming the task (`gradle-port bundles 01-16`); the prompt footer shows it. Keep `scope` to one sentence. `skill` passes on a loaded skill's own request (see "Skill requests"). `ask: false` never opens a dialog.
 - `mcp__smart-compact__release_grant` ends the grant.
 
@@ -131,6 +131,14 @@ When you write or edit a skill, consider whether its work fits (see "Where smart
 - The plugin reminds you after a run of tool calls with no new brief. When the work has moved on, replace the brief then; when nothing changed, carry on.
 - The brief takes the same content as `instructions` below. Replace it whole each time; it is not a log.
 - Autocompact can run in the middle of a turn without asking anyone. The brief is how what you know reaches that summary.
+
+## Scheduled prompts
+
+A `/loop` or scheduled task fires its original prompt every time. Beside it, the plugin tells you which firing this is, how long since the last one, whether the conversation was compacted since (and which skills to load again), and the next step you saved. The user sees each firing as one line.
+
+- Before a firing's turn ends, save the brief with `next`: the concrete thing the next firing should do ("check CI on #42; merge if green"), not the loop's goal, which comes with the prompt.
+- A next step flagged as saved before the last firing may be out of date: check it before acting on it.
+- `compact` with `resume` makes `resume` the next step; without `resume`, the saved next step stays.
 
 ## When to compact
 
