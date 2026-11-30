@@ -12,8 +12,25 @@ export type Firing = { count: number; at: number; turn: number; compactions: num
 
 export type PendingCompact = { instructions: string; resume?: string }
 
+// The main conversation's context fill at the last reading, the highest since its opening message
+// was last compared, and the fill from which the plugin writes its instructions into the
+// conversation (where its compaction hook is passed over).
+export type Fills = { last: number; peak: number; noteAt: number }
+
 // One project's answers to skills' grant requests that hold for every load.
 export type SkillChoices = { always: string[]; never: string[] }
+
+// What a resume of one session brings back of the main conversation's state, kept in the
+// store under its session id; `at` (ms) is when it was last saved, for pruning.
+export type SessionSnapshot = {
+  at: number
+  turns: number
+  grant?: Grant
+  brief?: Brief
+  skills: string[]
+  invoked: string[]
+  shown: Record<string, string>
+}
 
 declare module 'claude-code' {
   interface PluginState {
@@ -30,6 +47,17 @@ declare module 'claude-code' {
       invoked: string[]
       firings: Record<string, Firing>
       compactions: number
+      owner: string
+      headless: boolean
+      ownCompact: boolean
+      windowOffer: 'idle' | 'due' | 'done'
+      hooked: boolean
+      heads: Record<string, string>
+      fills: Fills
+      noted: string
+      checks: Record<string, number>
+      composed: string
+      expected: '' | 'own' | 'typed'
     }
   }
 }
