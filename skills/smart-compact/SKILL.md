@@ -39,7 +39,7 @@ Where an organization manages Claude Code, the plugin is not called when a skill
 - A skill that says not to call `request_grant` means a grant of your own for its work. Passing on its own request line with `skill` is how that line takes effect, so do it anyway.
 - Ignore a request line quoted as an example, or inside a code block.
 
-The same organizations also skip the plugin when autocompact or a manual `/compact` runs, so those compactions get neither the "Always keep" rules nor your brief. To make up for that, compact with `compact` at the work's natural boundaries, before autocompact would, so the summary gets your instructions. After any compaction you did not request, load the skills you were using again.
+The same organizations also skip the plugin when autocompact, idle compaction or a manual `/compact` runs. The plugin makes up for most of it: a typed `/compact` carries its instructions; near a compaction, a note headed "[smart-compact] Instructions for the next compaction" puts the rules and your brief into the conversation (nothing to do about it); and after a compaction it did not shape, its note gives your brief back. Instructions written into the conversation are weaker than ones the summarizer is given, so at the work's natural boundaries still compact with `compact`, before autocompact would. After any compaction you did not request, load the skills you were using again.
 
 ## Where smart-compact works best
 
@@ -120,7 +120,7 @@ When you write or edit a skill, consider whether its work fits (see "Where smart
 
 ## Subagents
 
-- A subagent's autocompact gets the "Always keep" rules like the main conversation's. On a long task, keep your own brief with `set_compact_brief`: it is the subagent's, separate from the main conversation's, and only your autocompact uses it. The brief reminders count your own tool calls.
+- A subagent's autocompact gets the "Always keep" rules like the main conversation's (in an organization, as a "[smart-compact] Instructions for the next compaction" note beside your first tool result: nothing to do about it). On a long task, keep your own brief with `set_compact_brief`: it is the subagent's, separate from the main conversation's, and only your autocompact uses it. The brief reminders count your own tool calls.
 - `compact` refuses in a subagent: the plugin can compact only the main conversation. Autocompact alone compacts a subagent, so the brief is how your task state survives it. Results still belong in files or the final report.
 - A subagent starts with its own copy of the grant held by whoever started it. Releasing one leaves the other.
 - A subagent never asks the user: `request_grant` there, or a skill's request line when you load the skill, only reports the grant you already hold, or applies a saved "Always".
@@ -156,7 +156,7 @@ A `/loop` or scheduled task fires its original prompt every time. Beside it, the
 
 ## Always keep
 
-This section is added to every compaction: the `compact` tool, manual `/compact`, and autocompact (with the task brief). A copy of this file at `~/.claude/skills/smart-compact/SKILL.md` overrides it.
+This section is added to every compaction: the `compact` tool, manual `/compact`, autocompact and idle compaction (with the task brief). A copy of this file at `~/.claude/skills/smart-compact/SKILL.md` overrides it.
 
 - All rules from CLAUDE.md files and from the user's auto-memory that were in effect, and the Session Startup / Workflow Rules they impose.
 - Every skill loaded this session by name, with the rules from it that are in play.
