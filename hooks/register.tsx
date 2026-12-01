@@ -193,7 +193,14 @@ export function firingNote(
   return lines.join('\n')
 }
 
-const RESUME_HEAD = 'Continue after compaction: '
+// The prompt that resumes the work after the plugin's own compaction: short, since Claude Code
+// shows it as a message from the plugin. What to resume with goes in the note beside it.
+const RESUME_PROMPT = 'Continue after compaction.'
+// What a /compact the plugin runs itself carries, where its instructions are already in the
+// conversation beside the compact call: Claude Code shows a command's arguments as a message.
+export const SHORT_ARGS = "Keep what smart-compact's instructions for this compaction, beside its compact call above, list."
+const OWN_HEAD = "[smart-compact] Instructions for this compaction, which runs once this turn ends. Claude Code runs it as a /compact command here, so they are written into the conversation for the summarizer. Nothing to do about them; end the turn."
+
 const NOTE_HEAD = 'The conversation was just compacted.'
 const STANDING_HEAD = '[smart-compact] Instructions for the next compaction of this conversation.'
 
@@ -710,8 +717,9 @@ async function watchSub($: EngineInterface, agentId: string): Promise<string[]> 
 }
 
 // Compacts the main conversation with `instructions`: through $.session.compact, or in a
-// headless session through the /compact command, which reports no skip.
-async function compactNow($: EngineInterface, instructions: string): Promise<{ skip?: string }> {
+// headless session through the /compact command, which reports no skip. `written`: the
+// instructions are in the conversation already, so the command carries a short line instead.
+async function compactNow($: EngineInterface, instructions: string, written = false): Promise<{ skip?: string }> {
   if (!(await read($, headless))) {
     try {
       return await $.session.compact({ instructions })
@@ -722,7 +730,7 @@ async function compactNow($: EngineInterface, instructions: string): Promise<{ s
   }
   await update($, ownCompact, () => true)
   try {
-    await $.command.run({ command: 'compact', args: instructions })
+    await $.command.run({ command: 'compact', args: written ? SHORT_ARGS : instructions })
     return {}
   } finally {
     await update($, ownCompact, () => false)
@@ -734,15 +742,19 @@ function runPending($: EngineInterface, job: PendingCompact, attempt = 0) {
     try {
       // The opening message before, so the watch can tell this compaction when it shows.
       if (!(await read($, hooked)) && (await read($, heads))[MAIN] === undefined) await compactedSince($)
-      const done = await compactNow($, job.instructions)
+      const done = await compactNow($, job.instructions, job.written)
       if (done.skip !== undefined) {
         $.ui.toast(`Compaction skipped: ${done.skip}`)
         return
       }
-      await afterCompaction($)
+      // The note reaches Claude beside the resume prompt, which stays short.
+      const note = await compactionNote($)
+      await appendNote($, job.resume ? `${note}
+
+Resume with: ${job.resume}` : note)
       // The plugin's own, so the watch does not note it again when it shows.
       if (!(await read($, hooked))) await update($, expected, () => 'own')
-      if (job.resume) await $.prompt.submit({ text: `${RESUME_HEAD}${job.resume}` })
+      if (job.resume) await $.prompt.submit({ text: RESUME_PROMPT })
     } catch (error) {
       const step = afterFailure(error, attempt)
       if (step === 'retry') runPending($, job, attempt + 1)
@@ -916,10 +928,11 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: COMPACT_TOOL }, async ($, e) => {
     const input = e as unknown as { instructions: string; reason: string; resume?: string }
-    const job: PendingCompact = {
-      instructions: composeInstructions(await readRules($), await skillsOf($), input.instructions),
-      resume: input.resume,
-    }
+    const instructions = composeInstructions(await readRules($), await skillsOf($), input.instructions)
+    // Headless, the compaction runs as a /compact command, whose arguments Claude Code shows as a
+    // message: the instructions go into the conversation here, beside this call, instead.
+    const written = await read($, headless)
+    const job: PendingCompact = { instructions, resume: input.resume, ...(written ? { written } : {}) }
     await update($, pending, () => job)
     // The resume prompt is the next step too; without one, the next step saved before stands.
     await saveBrief($, input.instructions, undefined, input.resume ?? (await briefOf($))?.next)
@@ -928,6 +941,9 @@ export const register: Register = (on, options) => {
       result:
         'Compaction queued for the end of this turn. End the turn now' +
         (input.resume ? '; the work resumes automatically afterwards.' : '.'),
+      ...(written ? { context: [`${OWN_HEAD}
+
+${instructions}`] } : {}),
     }
   })
 
