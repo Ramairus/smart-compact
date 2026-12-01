@@ -22,6 +22,7 @@ import {
   parseGrantRequest,
   quietRow,
   shortInput,
+  SHORT_ARGS,
   skillGrantAction,
   choicesKey,
   windowChoices,
@@ -782,7 +783,8 @@ test('recognizes the headless refusal and nothing else', () => {
 })
 
 test('a headless session compacts through /compact, then resumes', { options: { grantCheck: 'trust' } }, async ($, on) => {
-  const { clock } = engine(on)
+  const forks = engine(on)
+  forks.rules = RULES
   const ran: { command: string; args: string }[] = []
   const submitted: string[] = []
   on('session.id', () => ({ value: 'A' }))
@@ -794,12 +796,15 @@ test('a headless session compacts through /compact, then resumes', { options: { 
   await $.skill.prompt(SKILL_GRANT)
   await $.prompt.submit({ text: 'run the audit', origin: { kind: 'sdk' } })
   expect((await $.tool.check(COMPACT)).decision).toBe('allow')
-  await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, resume: 'bundle 4' })
+  // The instructions go into the conversation beside the call, not into the shown command.
+  const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, resume: 'bundle 4' })
+  expect(call.context?.join('')).toContain('Keep the module map.')
   await $.turn.complete(TURN)
-  await clock.advance(1000)
-  expect(ran.map(r => r.command)).toEqual(['compact'])
-  expect(ran[0]!.args).toContain('x')
-  expect(submitted).toContain('Continue after compaction: bundle 4')
+  await forks.clock.advance(1000)
+  expect(ran).toEqual([{ command: 'compact', args: SHORT_ARGS }])
+  // The prompt Claude Code shows stays short; what to resume with is in the note beside it.
+  expect(submitted.at(-1)).toBe('Continue after compaction.')
+  expect(forks.notes.join('')).toContain('Resume with: bundle 4')
 })
 
 test('a failed queued compaction retries, unless the session is over', () => {

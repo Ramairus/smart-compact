@@ -10,7 +10,8 @@ export type Brief = { instructions: string; turn: number; next?: string }
 // turn and compaction count at the last one.
 export type Firing = { count: number; at: number; turn: number; compactions: number }
 
-export type PendingCompact = { instructions: string; resume?: string }
+// `written`: the instructions are in the conversation, beside the compact call (headless).
+export type PendingCompact = { instructions: string; resume?: string; written?: boolean }
 
 // The main conversation's context fill at the last reading, the highest since its opening message
 // was last compared, and the fill from which the plugin writes its instructions into the
