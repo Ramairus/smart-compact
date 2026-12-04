@@ -11,7 +11,7 @@ A Claude Code plugin that lets Claude compact its own context, with your approva
 
 ## What it adds
 
-- **Tools:** `compact`, `set_compact_brief`, `request_grant`, `release_grant` (as `mcp__smart-compact__*`). A compaction runs after the current turn ends. It goes to your permission mode (your dialog, or the auto-mode classifier) unless a grant is active and still applies.
+- **Tools:** `compact`, `set_compact_brief`, `request_grant`, `release_grant` (as `mcp__smart-compact__*`). A compaction runs inside the turn where it can: the plugin lowers the autocompact window for Claude Code's own process (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, nothing written to your settings) to just under the current fill, so autocompact runs before Claude's next request and the turn goes on from the summary, with no resume prompt; the window goes back as soon as the compaction shows, and at the latest when the turn ends. While it is lowered, a subagent of the same session past that threshold may compact too. Where it can't (autocompact off, or a window that won't go that low), the compaction runs after the current turn ends, as before. It goes to your permission mode (your dialog, or the auto-mode classifier) unless a grant is active and still applies.
 - **Mid-turn compaction:** autocompact already runs mid-turn without stopping the work, and idle compaction summarizes a session left idle for about an hour. Claude keeps a task brief with `set_compact_brief`, and the plugin adds it to both, so what Claude knows survives. A toast says when one carried Claude's brief. You set when it runs with the autocompact window (`/autocompact`, `autoCompactWindow` in settings, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`). After the first autocompact, once that turn ends, the plugin offers to lower the window, unless you already set one. It asks once (or after an autocompact in a later session if you pick "Ask later") and applies your choice through `/autocompact`.
 - **Skill grants:** a skill asks for a grant with one line anywhere in its body:
 
@@ -35,9 +35,9 @@ A Claude Code plugin that lets Claude compact its own context, with your approva
 - **Scheduled prompts:** a `/loop` or scheduled task fires its original prompt every time. The plugin leaves that text alone and tells Claude, beside it, which firing this is, how long since the last, whether the conversation was compacted since, and the next step Claude saved with `set_compact_brief { next }`.
 - **Quiet transcript:** the plugin's tool calls show as their name and one short line (`Brief saved · /compact-brief to show`). Scheduled prompts show as one dim row in the same style; ctrl+o shows them in full. Claude Code doesn't let a plugin restyle rows it produced itself, so the plugin keeps those rows short instead: the prompt that resumes work after a compaction reads "Continue after compaction." (what to resume with reaches Claude in a note you don't see), and in the desktop app or another SDK host, where the plugin's compaction runs as a `/compact` command, the command carries one line while its instructions sit beside the `compact` call, out of sight. `/compact-brief` opens a pane with the current brief, grant scope and saved skill choices, even while Claude is working; Esc closes it. The model doesn't see the pane.
 - **Brief reminders:** while a grant is active or a brief is saved, Claude gets a reminder you don't see after a run of tool calls with no new brief, so the brief keeps up with the work.
-- **Skill:** `smart-compact`, which tells Claude when and how to compact. Its `## Always keep` section is added to every compaction. To use your own rules, copy it to `~/.claude/skills/smart-compact/SKILL.md` and edit it.
+- **Skill:** `smart-compact`, which tells Claude when and how to compact. Its `## Always keep` section is added to every compaction, including exact facts from tool output that can't be cheaply reproduced. Claude's instructions or brief can say an item can go (long tool output that no longer matters, say), and the summarizer is told they win. To use your own rules, copy it to `~/.claude/skills/smart-compact/SKILL.md` and edit it.
 
-After a compaction, Claude is reminded which skills were loaded so it can load them again.
+After a compaction, Claude is asked to load again, with its own Skill calls, the skills it had loaded and any its brief lists (`set_compact_brief { skills }`). A plugin can't load a skill into Claude's context itself, so this stays Claude's call: it may leave out a skill the work no longer needs. If it goes on working without some of them, it gets a warning naming them, once, and you see a short one: "Claude didn't reload all of its skills: pdf".
 
 ## Options
 
@@ -48,6 +48,7 @@ Set in `/config` or under `pluginConfigs` in settings:
 | `grantCheck` | `judge` | `judge`: check each grant against the conversation before using it. `trust`: an active grant always applies. |
 | `grantMaxTurns` | `30` | Turns after which a grant lapses whatever the check says. `0` for no limit. A skill renews its own grant when it is loaded again. |
 | `briefReminderCalls` | `25` | Tool calls with no new brief before Claude is reminded to update it. `0` to turn off. |
+| `reloadPatience` | `0` | After a compaction, other tool calls Claude may make before it is warned about skills it hasn't loaded again. `0` warns at the first. |
 
 ## Develop
 
