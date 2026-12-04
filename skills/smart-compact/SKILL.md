@@ -7,8 +7,11 @@ description: How to use the smart-compact tools well, and how to build them into
 
 The `smart-compact` plugin gives Claude four tools:
 
-- `mcp__smart-compact__compact { instructions, reason, resume? }` queues a compaction. It runs after the current turn ends, never mid-turn. With `resume`, the plugin submits a prompt after compaction so the work continues by itself.
-- `mcp__smart-compact__set_compact_brief { instructions, next? }` saves what any later compaction must keep, without compacting. Autocompact, which can run mid-turn, and `/compact` both use it. `next` is one line: what the next scheduled firing should start with (see "Scheduled prompts").
+- `mcp__smart-compact__compact { instructions, reason, resume? }` compacts the conversation. Its result says when:
+  - "Compaction runs before your next request, inside this turn": carry on with the work. You continue from the summary in the same turn; a note after it names the skills to load again, and `resume`, when you gave one, comes back in it.
+  - "Compaction queued for the end of this turn": end the turn. With `resume`, the plugin submits a prompt after compaction so the work continues by itself.
+  - A later tool result may say the compaction did not run inside the turn: end the turn then, and it runs as queued.
+- `mcp__smart-compact__set_compact_brief { instructions, next?, skills? }` saves what any later compaction must keep, without compacting. Autocompact, which can run mid-turn, and `/compact` both use it. `next` is one line: what the next scheduled firing should start with (see "Scheduled prompts"). `skills` names skills to load again after a compaction besides those loaded then (see "Skills after a compaction"); `compact` takes it too.
 - `mcp__smart-compact__request_grant { scope, label, skill?, ask? }` asks for permission to compact without asking, until the grant is released. `label` is three or four words naming the task (`gradle-port bundles 01-16`); the prompt footer shows it. Keep `scope` to one sentence. `skill` passes on a loaded skill's own request (see "Skill requests"). `ask: false` never opens a dialog.
 - `mcp__smart-compact__release_grant` ends the grant.
 
@@ -45,7 +48,7 @@ The same organizations also skip the plugin when autocompact, idle compaction or
 
 What it adds: you choose when the context is compacted and what the summary must keep, the work can pick itself back up afterwards, every compaction (autocompact too) carries your brief, and a grant lets all of this happen without stopping for the user.
 
-What a compaction always loses is the conversation itself: exact tool output, wording, the path the reasoning took. What survives is the summary your instructions and brief steer, and whatever was written to files. So smart-compact is strongest where the work's real state lives outside the chat, and the chat only carries direction.
+What a compaction always loses is the conversation itself: raw tool output, wording, the path the reasoning took. What survives is the summary your instructions and brief steer (it keeps exact facts when asked to), and whatever was written to files. So smart-compact is strongest where the work's real state lives outside the chat, and the chat only carries direction.
 
 Signs of a good fit:
 
@@ -65,7 +68,7 @@ When building it into a workflow, think about:
 - when to stop and release the grant: the work is done, or it waits on the user;
 - whether the user is around (see "Dialogs").
 
-When you do compact as part of such work, the usual order is: bring the files up to date, replace the brief, call `compact` with the same content as `instructions` (and `resume` when a grant is active), end the turn. Afterwards load the workflow's skills again and carry on from the files. Release the grant when the work it covered ends.
+When you do compact as part of such work, the usual order is: bring the files up to date, replace the brief, call `compact` with the same content as `instructions` (and `resume` when a grant is active), then end the turn, or carry on when the result says it runs inside the turn. Afterwards load the workflow's skills again and carry on from the files. Release the grant when the work it covered ends.
 
 ## Example integration
 
@@ -92,8 +95,8 @@ How a run goes:
 1. The user types `/bundle-workflow run AS`. The plugin reads the request line as the skill loads and asks once, or applies the saved choice. In an organization, Claude passes the line on with `request_grant { skill: "bundle-workflow", ... }` instead.
 2. Claude reads the index, picks AS.1 and saves a first brief: set AS, executing AS.1, the decisions recorded so far.
 3. Claude works through AS.1, ticking boxes as tasks finish and replacing the brief when the user decides something. If autocompact fires mid-bundle, the brief carries the direction and the checkboxes show the progress.
-4. AS.1 is done. Claude reports, then replaces the brief: "Set AS: AS.1 done, AS.2 next. AS.D1 open (A or B). The user chose X for AS.D0." It calls `compact` with the same text as `instructions` and the resume prompt, and ends the turn.
-5. The plugin checks the grant still covers the work, compacts, and submits the resume prompt. Claude loads `bundle-workflow` and `code-standards` again, reads the index, sees AS.1 checked, and starts AS.2 with a context that holds only the summary.
+4. AS.1 is done. Claude reports, then replaces the brief: "Set AS: AS.1 done, AS.2 next. AS.D1 open (A or B). The user chose X for AS.D0." It calls `compact` with the same text as `instructions` and the resume prompt. The result says it runs inside the turn, so Claude goes straight on; where it was queued instead, Claude ends the turn.
+5. The plugin checks the grant still covers the work and compacts before Claude's next request, or at the turn's end followed by the resume prompt. Claude loads `bundle-workflow` and `code-standards` again, reads the index, sees AS.1 checked, and starts AS.2 with a context that holds only the summary.
 6. When every bundle is done, or nothing can go on without the user's answers, Claude calls `compact` without `resume` (or doesn't compact at all), releases the grant, and reports with the questions batched.
 
 What the summaries lose here is AS.1's diffs, test output and the files it read. AS.2 needs none of it: what AS.2 needs is in its bundle file and the code. What must not be lost, which set this is, what the user decided and what is open, is in the brief and the index.
@@ -132,6 +135,14 @@ When you write or edit a skill, consider whether its work fits (see "Where smart
 - The brief takes the same content as `instructions` below. Replace it whole each time; it is not a log.
 - Autocompact can run in the middle of a turn without asking anyone. The brief is how what you know reaches that summary.
 
+## Skills after a compaction
+
+A compaction removes the text of every skill you loaded; their names survive, their rules do not. The plugin cannot load a skill for you, so the note after a compaction names the skills to load again: those loaded before it, and those your brief's `skills` names.
+
+- Load each one with the Skill tool, one call each, before you go on with the work.
+- Leave one out only when the work no longer needs it (a side task that is finished). That is your call: at your first other tool call (or after the few the user allows), or at the end of a turn you worked in, the plugin warns you once about the skills still missing, and the user sees a short warning too. Load any you still need then; otherwise carry on. A skill left out is not asked for after the next compaction.
+- Put a skill in the brief's `skills` when the work after a compaction will need it but you have not loaded it yet, or loaded it only in a subagent. `skills` stays with the brief when a later save leaves it out; `skills: []` clears it.
+
 ## Scheduled prompts
 
 A `/loop` or scheduled task fires its original prompt every time. Beside it, the plugin tells you which firing this is, how long since the last one, whether the conversation was compacted since (and which skills to load again), and the next step you saved. The user sees each firing as one line.
@@ -145,13 +156,14 @@ A `/loop` or scheduled task fires its original prompt every time. Beside it, the
 - Between units or phases of a large task, after the current one's results are written to files, not in the middle of an edit.
 - When earlier tool output (large file reads, search dumps, build logs) is no longer needed.
 - Not when the user is mid-discussion and will refer back to recent details.
-- After calling `compact`, end the turn right away with a one-line status.
+- After calling `compact`, read its result: when it runs inside the turn, go on with the next unit (loading the skills the note names first); when it is queued, end the turn right away with a one-line status.
 
-## What to put in `instructions`
+## What to put in `instructions` and the brief
 
 - The current task, what is done, what is next, in concrete terms (files, symbols, open questions).
 - Decisions the user made in this session and the reasons, so they are not re-litigated.
 - Anything not yet saved to a file (pending doc changes, findings).
+- What the summary may let go, a decision to make each time you write them. By default the summary keeps exact facts from tool output that can't be cheaply reproduced (see "Always keep"). Tool output is the largest part of most contexts, so once such a fact no longer matters (the failure is fixed, the run's results are in a file, the next step doesn't need it), say it can go; your instructions and brief outrank "Always keep" here. Where it still matters, say in what form to keep it: the exact numbers, the error verbatim, a short report of a long run.
 - Use `resume` only when a grant is active or the user said to keep going.
 
 ## Always keep
@@ -163,3 +175,4 @@ This section is added to every compaction: the `compact` tool, manual `/compact`
 - The user's explicit instructions and corrections from this session, verbatim where short.
 - The current task, its progress, and the next step.
 - Unflushed pending doc changes.
+- Exact facts from tool output that can't be cheaply reproduced (error messages, IDs, counts, results of long runs), verbatim, unless Claude's instructions or task brief say they can go.

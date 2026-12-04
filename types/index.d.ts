@@ -3,15 +3,28 @@
 export type Grant = { scope: string; label?: string; source: string; turn: number }
 
 // Claude's own account of the task, merged into compactions it did not request itself.
-// `next` is what the next scheduled firing should start with.
-export type Brief = { instructions: string; turn: number; next?: string }
+// `next` is what the next scheduled firing should start with; `skills`, skills to load again
+// after a compaction besides those the loop had loaded.
+export type Brief = { instructions: string; turn: number; next?: string; skills?: string[] }
+
+// The skills a compaction left a loop to load again, those of them its brief named, and the
+// loop's other tool calls since; past a few with skills still missing, it is warned once.
+export type Owed = { skills: string[]; brief: string[]; calls: number }
 
 // One scheduled prompt's firings this session: how many, and the time (ms), main-loop
 // turn and compaction count at the last one.
 export type Firing = { count: number; at: number; turn: number; compactions: number }
 
-// `written`: the instructions are in the conversation, beside the compact call (headless).
+// `written`: the instructions are in the conversation, beside the compact call (unless the
+// session was known not to be headless).
 export type PendingCompact = { instructions: string; resume?: string; written?: boolean }
+
+// A lowered autocompact window: the variable's value before (absent when it was unset), the
+// compaction it is for, and the main loop's step index and message count when it was lowered.
+export type Armed = { prior?: string; job: PendingCompact; step: number; count: number }
+
+// The main loop's latest step this turn (-1 before the first) and how many messages it carried.
+export type Steps = { index: number; count: number }
 
 // The main conversation's context fill at the last reading, the highest since its opening message
 // was last compared, and the fill from which the plugin writes its instructions into the
@@ -50,6 +63,7 @@ declare module 'claude-code' {
       compactions: number
       owner: string
       headless: boolean
+      interactive: boolean
       ownCompact: boolean
       windowOffer: 'idle' | 'due' | 'done'
       hooked: boolean
@@ -59,6 +73,11 @@ declare module 'claude-code' {
       checks: Record<string, number>
       composed: string
       expected: '' | 'own' | 'typed'
+      armed: Armed | null
+      steps: Steps
+      owedNote: PendingCompact | null
+      lapsedNote: boolean
+      reloads: Record<string, Owed>
     }
   }
 }
