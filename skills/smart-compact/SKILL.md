@@ -137,7 +137,7 @@ When you write or edit a skill, consider whether its work fits (see "Where smart
 
 ## Skills after a compaction
 
-A compaction removes the text of every skill you loaded; their names survive, their rules do not. The plugin cannot load a skill for you, so the note after a compaction names the skills to load again: those loaded before it, and those your brief's `skills` names.
+A compaction summarizes away the skills you loaded. A reminder after it may show their text again, but that text may be cut short, and it does not count as loading them: only a Skill call does, and the plugin's warning counts only those. The plugin cannot load a skill for you, so the note after a compaction names the skills to load again: those loaded before it, and those your brief's `skills` names.
 
 - Load each one with the Skill tool, one call each, before you go on with the work.
 - Leave one out only when the work no longer needs it (a side task that is finished). That is your call: at your first other tool call (or after the few the user allows), or at the end of a turn you worked in, the plugin warns you once about the skills still missing, and the user sees a short warning too. Load any you still need then; otherwise carry on. A skill left out is not asked for after the next compaction.

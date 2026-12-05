@@ -196,7 +196,8 @@ export function reloadAsk(skills: readonly string[], fromBrief: readonly string[
   ].filter(Boolean)
   return (
     `Load these skills again with the Skill tool, one call each, before you continue: ${lists.join('; ')}. ` +
-    'The compaction removed their text from your context. Leave one out only if the work no longer needs it.'
+    'A reminder after the compaction may show their text, but it may be cut short and does not count as loading them, so load them anyway. ' +
+    'Leave one out only if the work no longer needs it.'
   )
 }
 
