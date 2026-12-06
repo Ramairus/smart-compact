@@ -29,44 +29,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import run as R  # noqa: E402
+import harness as R  # noqa: E402
 import scenario_verbatim as SCN  # noqa: E402
-
-STORE = next((Path.home() / '.claude' / 'plugins' / 'store').glob('smart-compact_smart-compact-*.json'), None)
-_store_lock = threading.Lock()
-
-
-# ---------------------------------------------------------------- fork, brief, store
-
-def fork(seed):
-    """A copy of the seed session under a new id: the same conversation, no turn added."""
-    src = R.transcript(seed)
-    new = str(uuid.uuid4())
-    src.with_name(f'{new}.jsonl').write_text(src.read_text(encoding='utf-8').replace(seed, new), encoding='utf-8')
-    return new
-
-
-def store_edit(fn):
-    with _store_lock:
-        for attempt in range(5):
-            try:
-                data = json.loads(STORE.read_text(encoding='utf-8'))
-                fn(data)
-                STORE.write_text(json.dumps(data), encoding='utf-8')
-                return
-            except (json.JSONDecodeError, PermissionError):
-                time.sleep(0.5)
-        raise RuntimeError('could not update the plugin store')
-
-
-def inject_brief(sid, text):
-    snap = {'at': int(time.time() * 1000), 'turns': 1, 'brief': {'instructions': text, 'turn': 0},
-            'skills': [], 'invoked': [], 'shown': {}}
-    store_edit(lambda d: d.__setitem__(f'session:{sid}', snap))
-
-
-def drop_keys(sids):
-    store_edit(lambda d: [d.pop(f'session:{s}', None) for s in sids])
 
 
 # ---------------------------------------------------------------- grading
@@ -154,11 +118,11 @@ def run_one(spec, seed, a, outdir, made):
     rec = {**spec, 'cost': 0.0}
 
     for attempt in range(2):
-        sid = fork(seed['session'])
+        sid = R.fork(seed['session'])
         made.append(sid)
         if brief:
             (d / 'brief.txt').write_text(brief, encoding='utf-8')
-            inject_brief(sid, brief)
+            R.inject_brief(sid, brief)
         r = R.claude('/compact' + (f' {args}' if args else ''), seed['work'], a.model, resume=sid, plugin=plugin,
                      positional=True)
         rec['cost'] += r.get('total_cost_usd') or 0
@@ -215,7 +179,7 @@ def cmd_arms(a):
                     (outdir / 'runs' / name).mkdir(parents=True, exist_ok=True)
                     (outdir / 'runs' / name / 'error.txt').write_text(str(f.exception()), encoding='utf-8')
     finally:
-        drop_keys([s for s in made if s])
+        R.drop_keys([s for s in made if s])
     report(outdir)
 
 

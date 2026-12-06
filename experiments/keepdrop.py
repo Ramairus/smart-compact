@@ -29,9 +29,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import run as R  # noqa: E402
+import harness as R  # noqa: E402
 import scenario_keepdrop as SCN  # noqa: E402
-import verbatim as V  # noqa: E402  (fork, store helpers)
 
 ARMS = ['N', 'B', 'S', 'K', 'D', 'KD', 'KN', 'KT', 'U']
 SRC_LINES = []
@@ -114,10 +113,10 @@ def run_one(spec, seed, a, outdir, made):
         (d / 'brief.txt').write_text(brief, encoding='utf-8')
 
     for attempt in range(2):
-        sid = V.fork(seed['session'])
+        sid = R.fork(seed['session'])
         made.append(sid)
         if brief:
-            V.inject_brief(sid, brief)
+            R.inject_brief(sid, brief)
         r, ents, cut = compact(sid, work, a.model, plugin, args, brief)
         rec['cost'] += r.get('total_cost_usd') or 0
         if cut is not None:
@@ -172,7 +171,7 @@ def cmd_arms(a):
                     (outdir / 'runs' / name).mkdir(parents=True, exist_ok=True)
                     (outdir / 'runs' / name / 'error.txt').write_text(str(f.exception()), encoding='utf-8')
     finally:
-        V.drop_keys([s for s in made if s])
+        R.drop_keys([s for s in made if s])
     report(outdir)
 
 
@@ -301,7 +300,7 @@ def main():
         if a.dev:
             R.PLUGIN_DIR = HERE.parent
             # A plugin loaded from a folder keeps its store under its own name.
-            V.STORE = next((Path.home() / '.claude' / 'plugins' / 'store').glob('smart-compact_inline-*.json'))
+            R.STORE = next((Path.home() / '.claude' / 'plugins' / 'store').glob('smart-compact_inline-*.json'))
         cmd_arms(a)
     elif a.cmd == 'regrade':
         regrade(a.dir)
