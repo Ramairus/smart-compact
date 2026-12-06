@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
 
-import type { Armed, Brief, Fills, Firing, Grant, Owed, PendingCompact, SessionSnapshot, SkillChoices, Steps } from '../types'
+import type { Armed, Brief, Deferral, Fills, Firing, Grant, Owed, PendingCompact, SessionSnapshot, SkillChoices, StepAdds, Steps } from '../types'
 
 const PLUGIN = 'smart-compact'
 const COMPACT_TOOL = `mcp__${PLUGIN}__compact`
@@ -51,7 +51,7 @@ const hooked = atom({ plugin: 'smart-compact', key: 'hooked' } as const, false)
 const heads = atom({ plugin: 'smart-compact', key: 'heads' } as const, {} as Record<string, string>)
 // The main conversation's context fill at the last reading, and the fill from which a compaction
 // may come before the plugin can act; the instructions last written into it, as a fingerprint.
-const fills = atom({ plugin: 'smart-compact', key: 'fills' } as const, { last: 0, peak: 0, noteAt: 0 } as Fills)
+const fills = atom({ plugin: 'smart-compact', key: 'fills' } as const, { last: 0, peak: 0 } as Fills)
 const noted = atom({ plugin: 'smart-compact', key: 'noted' } as const, '')
 // By loop: tool calls since its opening message was last compared.
 const checks = atom({ plugin: 'smart-compact', key: 'checks' } as const, {} as Record<string, number>)
@@ -65,6 +65,17 @@ const expected = atom({ plugin: 'smart-compact', key: 'expected' } as const, '' 
 // did not come and runs at the turn's end instead.
 const armed = atom({ plugin: 'smart-compact', key: 'armed' } as const, null as Armed | null)
 const steps = atom({ plugin: 'smart-compact', key: 'steps' } as const, { index: -1, count: 0 } as Steps)
+// Where the hook is passed over: this step's tool results, the autocompact put off for a brief
+// saved in the step that brings it, and the step whose brief a compaction ran without.
+const stepAdds = atom({ plugin: 'smart-compact', key: 'stepAdds' } as const, { index: -1, tokens: 0, note: false } as StepAdds)
+const deferral = atom({ plugin: 'smart-compact', key: 'deferral' } as const, null as Deferral | null)
+const briefMissed = atom({ plugin: 'smart-compact', key: 'briefMissed' } as const, -1)
+// A note appended at a turn's end, owed a deferral at the next prompt; and the autocompact window
+// last seen (source, window, model limit), to tell when the user changes it.
+const deferNext = atom({ plugin: 'smart-compact', key: 'deferNext' } as const, false)
+// Where the hook is passed over, a compact call's job held until the step after the call (`step`).
+const armNext = atom({ plugin: 'smart-compact', key: 'armNext' } as const, null as { job: PendingCompact; step: number } | null)
+const lastWindow = atom({ plugin: 'smart-compact', key: 'lastWindow' } as const, '')
 const owedNote = atom({ plugin: 'smart-compact', key: 'owedNote' } as const, null as PendingCompact | null)
 const lapsedNote = atom({ plugin: 'smart-compact', key: 'lapsedNote' } as const, false)
 // By loop: the skills a compaction left it to load again, until it loads them or is warned.
@@ -155,11 +166,16 @@ async function readRules($: EngineInterface): Promise<string> {
 // let a rule's item go, such as long tool output that no longer matters; the header says so.
 export const RULES_HEADER = 'Always keep:'
 export const RULES_HEADER_YIELDING = 'Always keep, unless the instructions below say an item can go:'
+// How to leave an item out. Summaries kept what a brief dropped in the list of user messages and in
+// notes that it was left out, and dropped its neighbours too (a URL printed beside a dropped token).
+export const DROP_RULE =
+  'What the instructions below say to leave out, leave out everywhere, the list of user messages included, ' +
+  'and write no note that it was left out. Leave out only what they name: other facts from the same output stay.'
 
 export function composeInstructions(rules: string, loaded: readonly string[], extra?: string): string {
   const parts = []
   const more = extra?.trim()
-  if (rules) parts.push(`${more ? RULES_HEADER_YIELDING : RULES_HEADER}\n${rules}`)
+  if (rules) parts.push(`${more ? RULES_HEADER_YIELDING : RULES_HEADER}\n${rules}${more ? `\n\n${DROP_RULE}` : ''}`)
   if (loaded.length) parts.push(`Skills loaded this session (keep their active rules): ${loaded.join(', ')}`)
   if (more) parts.push(more)
   return parts.join('\n\n')
@@ -171,7 +187,12 @@ export function briefSection(saved: Brief | null, now: number): string {
   const when = age <= 0 ? 'this turn' : `${age} turn${age === 1 ? '' : 's'} ago`
   const next = saved.next?.trim() ? `\nNext step: ${saved.next.trim()}` : ''
   const skills = saved.skills?.length ? `\nSkills to load again after a compaction: ${saved.skills.join(', ')}` : ''
-  return `Claude's task brief (written ${when}; newer conversation wins where they differ):\n${saved.instructions.trim()}${next}${skills}`
+  // Instructions, not a dated snapshot the conversation overrides: a dropped item is still in the
+  // conversation, so "newer conversation wins" would undo the drop. Facts still come from the conversation.
+  return (
+    `Claude's instructions for this summary (its task brief, written ${when}). Follow what it says to keep and what to leave out. ` +
+    `Where the conversation has moved on since, take the facts from the conversation:\n${saved.instructions.trim()}${next}${skills}`
+  )
 }
 
 // The skills a loop loads again after a compaction: those it had loaded, those an earlier
@@ -267,22 +288,14 @@ const IN_TURN_KEPT =
 const OWN_HEAD = "[smart-compact] Instructions for this compaction, which runs once this turn ends. They are written into the conversation for the summarizer, in case Claude Code runs it as a /compact command. Nothing to do about them; end the turn."
 
 const NOTE_HEAD = 'The conversation was just compacted.'
+const MISSED_NOTE =
+  'It came in the step that saved your latest brief, which it kept out of the summary, so the summary ' +
+  'followed the brief before it. Where the new brief names command output or file contents, fetch them ' +
+  'again if you need them exactly.'
 const STANDING_HEAD = '[smart-compact] Instructions for the next compaction of this conversation.'
 
-// Idle compaction: Claude Code compacts a session left idle before its one-hour prompt cache
-// expires, once the context holds CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS (200k by default, at least
-// 100k). Autocompact: the instructions go in once the context is NOTE_SHARE of the way to it.
-const IDLE_MIN = 200_000
-const IDLE_FLOOR = 100_000
-const NOTE_SHARE = 0.7
 // A subagent's tool calls compare its opening message every CHECK_EVERY calls.
 const CHECK_EVERY = 3
-
-// The context fill from which a compaction may come before the plugin can act: the lower of
-// autocompact's (NOTE_SHARE of its threshold, when it is on) and idle compaction's.
-export function noteThreshold(autoAt: number | undefined, idleMin: number): number {
-  return Math.min(autoAt ? Math.round(autoAt * NOTE_SHARE) : Infinity, idleMin)
-}
 
 // A short stable fingerprint of a value, to tell whether it changed.
 export function fingerprint(value: unknown): string {
@@ -460,7 +473,7 @@ async function restore($: EngineInterface, saved: SessionSnapshot | undefined) {
   await update($, firings, () => ({}))
   await update($, compactions, () => 0)
   await update($, heads, () => ({}))
-  await update($, fills, () => ({ last: 0, peak: 0, noteAt: 0 }))
+  await update($, fills, () => ({ last: 0, peak: 0 }))
   await update($, noted, () => '')
   await update($, checks, () => ({}))
   await update($, expected, () => '')
@@ -641,7 +654,7 @@ async function remember($: EngineInterface, id: string | undefined, text: string
 
 export function briefReminder(calls: number, hasBrief: boolean): string {
   return hasBrief
-    ? `[smart-compact] Your task brief was saved ${calls} tool calls ago. If the work has moved on since (a step finished, a decision made, a new next step), replace it now with set_compact_brief; otherwise carry on.`
+    ? `[smart-compact] Your task brief was saved ${calls} tool calls ago. If a compaction ran now, would it keep what the next step needs and leave out what no longer matters? If not, replace the brief with set_compact_brief; otherwise carry on.`
     : '[smart-compact] A compact grant is active but no task brief is saved. Save one now with set_compact_brief so an autocompact keeps the task state.'
 }
 
@@ -668,9 +681,43 @@ async function standingInstructions($: EngineInterface, agentId?: string, extra?
   return composeInstructions(await readRules($), await skillsOf($, agentId), [saved, extra].filter(Boolean).join('\n\n'))
 }
 
+// Where the hook is passed over: the main conversation's instructions as a note to write, unless
+// a copy of these very instructions is already in this stretch of the conversation (`noted`,
+// cleared by every compaction). What they say counts, not the brief's age, which grows every turn.
+async function freshNote($: EngineInterface): Promise<string | undefined> {
+  const instructions = await standingInstructions($)
+  if (!instructions) return undefined
+  const saved = await briefOf($)
+  const [rules, skills] = [await readRules($), await skillsOf($)]
+  const key = fingerprint([rules, skills, saved?.instructions, saved?.next])
+  if ((await read($, noted)) === key) return undefined
+  await update($, noted, () => key)
+  // `noted` starts over in every process: a headless turn, a resume. The conversation since the last
+  // compaction may hold these instructions already; then no copy is written, and none is put off for.
+  // The brief's age line changes every turn, so its parts are matched, not the note whole.
+  const parts = [STANDING_HEAD, rules, saved?.instructions ?? '', saved?.next ?? '', skills.join(', ')].filter(Boolean)
+  if (await carries($, parts)) return undefined
+  return standingNote(instructions)
+}
+
+// Whether one text block of the main conversation since its last compaction holds every part.
+async function carries($: EngineInterface, parts: readonly string[]): Promise<boolean> {
+  const api = await $.session.messages({ as: 'api' })
+  if (!Array.isArray(api)) return false
+  for (const message of api) {
+    const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content
+    for (const block of blocks) {
+      const text = (block as { text?: unknown }).text
+      if (typeof text === 'string' && parts.every(part => text.includes(part))) return true
+    }
+  }
+  return false
+}
+
 // The note the compacted loop reads next: the main conversation's, or a subagent's own.
-// `carry`: the summary was written without the plugin's instructions, so the note gives back
-// the brief Claude saved, which the summary may have lost.
+// `carry`: the summary was written without the plugin's instructions, so the brief Claude saved,
+// which the summary may have lost, comes back: a subagent's here, the main conversation's in the
+// instructions note that follows this one (freshNote: the compaction cleared `noted`).
 async function compactionNote($: EngineInterface, agentId?: string, carry = false): Promise<string> {
   await setCalls($, 0, agentId)
   if (!agentId) await update($, compactions, n => n + 1)
@@ -681,15 +728,28 @@ async function compactionNote($: EngineInterface, agentId?: string, carry = fals
   const skills = reloadList(await skillsOf($, agentId), await owedOf($, agentId), fromBrief)
   await update($, loaded, map => withLoop(map, agentId, null))
   await update($, reloads, map => withLoop(map, agentId, skills.length ? { skills, brief: fromBrief.filter(s => skills.includes(s)), calls: 0 } : null))
-  const note = [
+  const head = [
     NOTE_HEAD,
     reloadAsk(skills, fromBrief),
     (await grantOf($, agentId)) || saved ? 'Refresh the task brief with set_compact_brief once you are oriented.' : '',
   ]
     .filter(Boolean)
     .join(' ')
+  // A brief saved in the step that brought this compaction, which the plugin could not put off.
+  const missed = !agentId && (await read($, briefMissed)) >= 0
+  if (missed) await update($, briefMissed, () => -1)
+  const note = missed ? `${head}
+
+${MISSED_NOTE}` : head
   const brief = carry ? briefSection(saved, await read($, turns)) : ''
-  return brief ? `${note}\n\nThe summary was written without the plugin's instructions, so it may have lost your task brief. ${brief}` : note
+  if (!brief) return note
+  const lost = "The summary was written without the plugin's instructions, so it may have lost your task brief."
+  // Giving a brief back after the summary cannot bring back what the summary already dropped.
+  const check =
+    'Check that the summary has what the brief says to keep. Anything it lacks was not carried: get it again from files or by rerunning, not from memory.'
+  return agentId
+    ? `${note}\n\n${lost} ${check} ${brief}`
+    : `${note}\n\n${lost} ${check} The brief is given back in the instructions below.`
 }
 
 async function appendNote($: EngineInterface, text: string, agentId?: string) {
@@ -736,22 +796,12 @@ async function compactedSince($: EngineInterface, agentId?: string): Promise<boo
   return replacedHead(before, now)
 }
 
-// Where the hook does not run: from which fill the instructions go into the conversation.
-async function refreshNoteAt($: EngineInterface) {
-  const breakdown = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
-  const env = Number(await $.env.get('CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS'))
-  const idleMin = Math.max(IDLE_FLOOR, env > 0 ? env : IDLE_MIN)
-  const autoAt = breakdown?.isAutoCompactEnabled ? breakdown.autoCompactThreshold : undefined
-  await update($, fills, f => ({ ...f, noteAt: noteThreshold(autoAt, idleMin) }))
-}
-
 // Where the hook does not run, what the main conversation reads now. A compaction shows in
 // $.session.messages only once its turn is over (a typed /compact, after it ran), so the opening
 // message is compared when a prompt arrives and when a turn ends; the first tool call records it.
-// After a compaction: the note (with the brief, unless the compaction carried it), the toast when
-// it gave the brief back, and the window offer. Once a compaction may be near, the plugin's
-// instructions, beside a prompt or a tool result, where they enter the conversation at once
-// (a row appended between turns waits for the next prompt, too late for idle compaction).
+// After a compaction: the note, the toast when the brief comes back, and the window offer. Then
+// the plugin's instructions, whenever this stretch of the conversation has no copy of them yet:
+// beside a prompt or a tool result, or at a turn's end in a row that goes with the next prompt.
 async function watchMain($: EngineInterface, at: 'prompt' | 'tool' | 'end'): Promise<string[]> {
   if (await read($, hooked)) return []
   const fill = (await $.session.usage()).context.tokens
@@ -774,6 +824,8 @@ async function watchMain($: EngineInterface, at: 'prompt' | 'tool' | 'end'): Pro
       await update($, expected, () => '')
       await update($, composed, () => '')
       await update($, fills, f => ({ ...f, last: fill ?? 0 }))
+      // Whoever compacted, the summary took the last copy of the instructions with it.
+      await update($, noted, () => '')
       if (whose !== 'own') {
         const saved = await briefOf($)
         out.push(await compactionNote($, undefined, whose !== 'typed'))
@@ -784,17 +836,11 @@ async function watchMain($: EngineInterface, at: 'prompt' | 'tool' | 'end'): Pro
       }
     }
   } else if (!known) await compactedSince($)
-  const { last, noteAt } = await read($, fills)
-  if (at !== 'end' && noteAt > 0 && last >= noteAt) {
-    const instructions = await standingInstructions($)
-    // What they say, not the brief's age, which grows every turn.
-    const saved = await briefOf($)
-    const key = fingerprint([await readRules($), await skillsOf($), saved?.instructions, saved?.next])
-    if (instructions && (await read($, noted)) !== key) {
-      await update($, noted, () => key)
-      out.push(standingNote(instructions))
-    }
-  }
+  // The instructions, once in every stretch between compactions and again whenever they change:
+  // autocompact keeps the exchange that brings it out of the summary, so a copy written any
+  // earlier is read by the summarizer. A new brief brings its own (set_compact_brief).
+  const note = await freshNote($)
+  if (note) out.push(note)
   return out
 }
 
@@ -907,8 +953,6 @@ async function offerWindow($: EngineInterface) {
   const chosen = choices[labels.indexOf(answer)]
   if (chosen === undefined) return
   const { text } = await $.command.run({ command: 'autocompact', args: kTokens(chosen) })
-  // The instructions' threshold follows the new window from the next prompt.
-  await update($, fills, f => ({ ...f, noteAt: 0 }))
   $.ui.toast(text ?? `Autocompact window set to ${kTokens(chosen)}. Change it with /autocompact.`)
 }
 
@@ -990,11 +1034,250 @@ async function disarm($: EngineInterface): Promise<Armed | null> {
   return held
 }
 
+// Where the hook is passed over, a new brief's instructions ride the result of the call that saved
+// it. Autocompact keeps the exchange that brings it out of the summary, so when that call's step
+// (its tool results, siblings included) carries the conversation past the threshold, the compaction
+// is put off by one request: the step is then behind the exchange kept, and summarized.
+const OFF_ENV = 'DISABLE_AUTO_COMPACT'
+// The fill a step's results are projected to within this of the threshold counts as reaching it.
+const DEFER_MARGIN = 2_000
+// Room left under the model's own limit for the one request that runs over the threshold.
+const DEFER_HEADROOM = 8_000
+// A step's results as the engine counts them, against an estimate from characters: dense logs,
+// hex and numbers run up to about three times higher.
+const DEFER_PESSIMISM = 3
+// Log lines and code run denser than prose: a low figure errs towards putting the compaction off.
+const CHARS_PER_TOKEN = 3
+
+export const estimateTokens = (chars: number) => Math.ceil(chars / CHARS_PER_TOKEN)
+
+// The window that puts the threshold `margin` above `tokens`, for a threshold that sits a fixed
+// buffer under its window; undefined when it would not raise the window.
+export function deferWindow(tokens: number, window: number, threshold: number, margin = DEFER_MARGIN): number | undefined {
+  const target = tokens + margin + (window - threshold)
+  return target > window ? target : undefined
+}
+
+// After a main-loop tool call: adds its result to the step's count (`note`: it carried a fresh copy
+// of the plugin's instructions). A step that carries one puts the next autocompact off by one
+// request, whether or not one is due: autocompact keeps the exchange that brings it out of the
+// summary, and the engine counts a step's results higher than any estimate from characters; with
+// none due the deferral changes nothing. The count only guards that one request against the
+// model's own limit; past the guard, the deferral goes and the miss is noted.
+async function countStep($: EngineInterface, chars: number, note = false) {
+  const at = (await read($, steps)).index
+  await update($, stepAdds, s =>
+    s.index === at
+      ? { ...s, tokens: s.tokens + estimateTokens(chars), note: s.note || note }
+      : { index: at, tokens: estimateTokens(chars), note },
+  )
+  const step = await read($, stepAdds)
+  if (!step.note || (await read($, armed))) return
+  const { context } = await $.session.usage({ breakdown: 'summary' })
+  if (context.tokens === undefined) return
+  const projected = context.tokens + DEFER_PESSIMISM * step.tokens
+  const held = await read($, deferral)
+  if (held) {
+    if (held.step === at && !roomFor(projected, context.window)) {
+      await undefer($)
+      await update($, briefMissed, () => at)
+    }
+    return
+  }
+  const done = await deferCompaction($, projected, at, context.window, step.offTried)
+  if (done === 'offFailed' || done === 'failed') await update($, stepAdds, s => ({ ...s, offTried: true }))
+  if (done === 'deferred') $.ui.log(`${PLUGIN}: autocompact put off by one request, so the new note is summarized`, { to: 'debug' })
+  else if (done === 'failed') await update($, briefMissed, () => at)
+}
+
+// The same for a note that goes out with a prompt: the turn's first request is put off, and the
+// deferral goes at that turn's first step (any index past -1).
+async function deferTurnStart($: EngineInterface, chars: number) {
+  if (await read($, armed)) return
+  const { context } = await $.session.usage({ breakdown: 'summary' })
+  if (context.tokens === undefined) return
+  const done = await deferCompaction($, context.tokens + DEFER_PESSIMISM * estimateTokens(chars), -1, context.window, false)
+  if (done === 'deferred') $.ui.log(`${PLUGIN}: autocompact put off by one request, so the new note is summarized`, { to: 'debug' })
+}
+
+// Whether the one request that may run over the threshold fits under the model's own limit.
+const roomFor = (projected: number, limit: number) => projected + DEFER_HEADROOM <= limit
+
+// The characters a tool result adds to the conversation, its notes included.
+const resultChars = (out: { text?: string; result?: unknown; context?: readonly string[] }) =>
+  (out.text ?? (typeof out.result === 'string' ? out.result : JSON.stringify(out.result ?? ''))).length +
+  (out.context ?? []).join('').length
+
+// Puts the next autocompact off by one request: autocompact switched off for it (unless that was
+// tried in this step and did not take), or else a window raised past the projection. Each is read
+// back. 'unneeded': the threshold is already past the projection, for now (a sibling result may
+// change that); 'offFailed': the switch did not take and no raise is needed yet; 'failed': nothing
+// holds, or the request could reach the model's limit. Nothing changed then.
+async function deferCompaction(
+  $: EngineInterface,
+  projected: number,
+  step: number,
+  limit: number,
+  offTried?: boolean,
+): Promise<'deferred' | 'unneeded' | 'offFailed' | 'failed'> {
+  const now = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+  if (!now?.isAutoCompactEnabled || now.autoCompactThreshold === undefined || !roomFor(projected, limit)) return 'failed'
+  if (!offTried && (await trySet($, 'off', '1', after => !after.isAutoCompactEnabled))) {
+    await update($, deferral, d => d && { ...d, step })
+    return 'deferred'
+  }
+  const target = deferWindow(projected, now.rawMaxTokens, now.autoCompactThreshold)
+  if (target === undefined) return offTried ? 'unneeded' : 'offFailed'
+  if (target <= limit && (await trySet($, 'window', String(target), after =>
+    after.autoCompactThreshold !== undefined && after.autoCompactThreshold >= projected))) {
+    await update($, deferral, d => d && { ...d, step })
+    return 'deferred'
+  }
+  return 'failed'
+}
+
+// Where the user set the autocompact window (by settings, /autocompact or the variable) so near the
+// model's limit that the one request a deferral lets over the threshold has little room, a note
+// that misses a summary is likelier: said once per window, at the session's start and when it changes.
+const MIN_ROOM = 50_000
+const USER_SET = new Set(['env', 'settings', 'clientdata'])
+
+export function windowWarning(window: number, threshold: number, limit: number, minRoom = MIN_ROOM): string | undefined {
+  const room = limit - threshold
+  if (room >= minRoom) return undefined
+  const advised = limit - minRoom + (window - threshold)
+  return (
+    `smart-compact: your autocompact window (${kTokens(window)}) leaves ${kTokens(room)} under the model's ` +
+    `${kTokens(limit)} limit. When Claude saves its brief just before a compaction, the plugin puts the ` +
+    `compaction off by one request so the summary reads the brief; with this little room it may not. ` +
+    `A window of ${kTokens(advised)} or less leaves room. Change it with /autocompact.`
+  )
+}
+
+// Where an organization manages Claude Code (managed settings), its security plugin passes the
+// plugin's session.compact and skill.prompt hooks over, and Claude Code says so at every compaction
+// and skill load. The plugin cannot leave those hooks out within a load: they are fixed then, a
+// plugin writes no settings, and the hook that could answer its own option (settings.read) is
+// passed over too. So with `managed` left at 'auto', it sets the option to 'yes' itself, through
+// Claude Code's own `claude plugin configure`; the change reloads it without those hooks. 'no'
+// keeps them. Either way the session gets one notice.
+export const ORG_NOTICE =
+  "smart-compact: this Claude Code is managed by an organization, whose security plugin passes some of the plugin's " +
+  'hooks over. The plugin works around them, so a few features may be a teeny bit less reliable here.'
+const ORG_NOTICED = 'orgNoticedFor'
+const ORG_TRIED = 'managedTriedFor'
+
+// The installed plugin whose directory is `root`, by its full id; undefined for a copy loaded from
+// a folder of its own (--plugin-dir), or output that is not the list.
+export function ownPluginId(listJson: string, root: string): string | undefined {
+  const norm = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  try {
+    const list = JSON.parse(listJson) as { id?: unknown; installPath?: unknown }[]
+    if (!Array.isArray(list)) return undefined
+    const hit = list.find(p => typeof p.installPath === 'string' && norm(p.installPath) === norm(root))
+    return typeof hit?.id === 'string' ? hit.id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function orgSetup($: EngineInterface, managed: string) {
+  if (managed !== 'yes') {
+    const policy = await $.settings.read({ source: 'policy' })
+    if (!(policy && typeof policy === 'object' && Object.keys(policy).length)) return
+  }
+  const id = await $.session.id()
+  if ((await $.store.get(ORG_NOTICED)) !== id) {
+    await $.store.set(ORG_NOTICED, id)
+    $.ui.toast(ORG_NOTICE)
+  }
+  // One try a session: a failure is tried again in the next one.
+  if (managed !== 'auto' || (await $.store.get(ORG_TRIED)) === id) return
+  await $.store.set(ORG_TRIED, id)
+  // `configure` takes the full id (name@marketplace), which only the installed list gives, by path.
+  const listed = await $.process
+    .run(['claude', 'plugin', 'list', '--json'])
+    .catch(error => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const own = listed.exitCode === 0 ? ownPluginId(listed.stdout, $.plugin.root) : undefined
+  if (!own) {
+    $.ui.log(`${PLUGIN}: managed settings found, but this copy is not an installed plugin (${$.plugin.root}); the Organization-managed option is left as it is`, { to: 'debug' })
+    return
+  }
+  const ran = await $.process
+    .run(['claude', 'plugin', 'configure', own, '--values-stdin'], { stdin: JSON.stringify({ managed: 'yes' }) })
+    .catch(error => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  $.ui.log(
+    ran.exitCode === 0
+      ? `${PLUGIN}: managed settings found; the Organization-managed option is set, and the plugin reloads without the hooks they pass over`
+      : `${PLUGIN}: setting the Organization-managed option failed (${ran.stderr.trim().slice(0, 200) || `exit ${ran.exitCode}`}); tried again next session`,
+    { to: 'debug' },
+  )
+}
+
+async function watchWindow($: EngineInterface, at: 'start' | 'change') {
+  if ((await read($, deferral)) || (await read($, armed))) return
+  const { context } = await $.session.usage({ breakdown: 'summary' })
+  const now = context.breakdown
+  if (!now) return
+  const seen = `${now.autocompactSource}:${now.rawMaxTokens}:${context.window}`
+  const before = await read($, lastWindow)
+  await update($, lastWindow, () => seen)
+  // The first reading counts as a change: the session's start may come before the breakdown does.
+  if (before === seen) return
+  if (!now.isAutoCompactEnabled || now.autoCompactThreshold === undefined || !USER_SET.has(now.autocompactSource)) return
+  const text = windowWarning(now.rawMaxTokens, now.autoCompactThreshold, context.window)
+  const key = `windowWarned:${seen}`
+  if (!text || (await $.store.get(key))) return
+  await $.store.set(key, true)
+  $.ui.toast(text)
+}
+
+// The two variables a deferral changes, read and written by their literal names.
+const readDeferVar = ($: EngineInterface, how: Deferral['how']) =>
+  how === 'window' ? $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW') : $.env.get('DISABLE_AUTO_COMPACT')
+const writeDeferVar = ($: EngineInterface, how: Deferral['how'], value: string | undefined) =>
+  how === 'window' ? $.env.set('CLAUDE_CODE_AUTO_COMPACT_WINDOW', value) : $.env.set('DISABLE_AUTO_COMPACT', value)
+const deferVarName = (how: Deferral['how']) => (how === 'window' ? WINDOW_ENV : OFF_ENV)
+
+// Sets the variable `how` names to `value` and keeps it, recorded as the deferral, when the
+// breakdown read back passes `holds`; otherwise puts the variable back.
+async function trySet(
+  $: EngineInterface,
+  how: Deferral['how'],
+  value: string,
+  holds: (after: { isAutoCompactEnabled: boolean; autoCompactThreshold?: number }) => boolean,
+): Promise<boolean> {
+  const prior = await readDeferVar($, how)
+  try {
+    if ((await writeDeferVar($, how, value))?.deny === undefined) {
+      const after = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+      if (after && holds(after)) {
+        await update($, deferral, () => ({ how, prior, step: -1 }))
+        return true
+      }
+    }
+  } catch (error) {
+    $.ui.log(`${PLUGIN}: setting ${deferVarName(how)} failed: ${String(error)}`, { to: 'debug' })
+  }
+  await writeDeferVar($, how, prior).catch(error => $.ui.log(`${PLUGIN}: restoring ${deferVarName(how)} failed: ${String(error)}`))
+  return false
+}
+
+// Puts a deferral back; called once the request after the deferring step has gone out, and at a
+// turn's end or the next prompt in case it did not.
+async function undefer($: EngineInterface) {
+  const held = await read($, deferral)
+  if (!held) return
+  await update($, deferral, () => null)
+  const out = await writeDeferVar($, held.how, held.prior).catch(error => ({ deny: String(error) }))
+  if (out?.deny !== undefined) $.ui.log(`${PLUGIN}: restoring ${deferVarName(held.how)} failed: ${out.deny}`)
+}
+
 // The note after an in-turn compaction, with the resume line Claude gave. `carry`: the hook was
 // passed over, so the summarizer never had the instructions, and the brief comes back whole.
 async function inTurnNote($: EngineInterface, job: PendingCompact, carry = false): Promise<string> {
   const note = await compactionNote($, undefined, carry)
-  return [note, IN_TURN_KEPT, job.resume ? `Continue with: ${job.resume}` : ''].filter(Boolean).join('\n\n')
+  return [note, job.delayed ? '' : IN_TURN_KEPT, job.resume ? `Continue with: ${job.resume}` : ''].filter(Boolean).join('\n\n')
 }
 
 // The armed compaction showed without the plugin's hook: the watch is told it was the plugin's
@@ -1051,12 +1334,19 @@ export const register: Register = (on, options) => {
   }
   const briefEvery = Number(options.briefReminderCalls ?? 25)
   const reloadPatience = Math.max(0, Number(options.reloadPatience ?? RELOAD_PATIENCE) || 0)
+  // An organization-managed Claude Code passes the plugin's session.compact and skill.prompt hooks
+  // over at every compaction and skill load, and Claude Code says so each time. Told so, the plugin
+  // leaves them out and works around them from the start, as it does there anyway.
+  const managedOption = String(options.managed ?? 'auto')
+  const managed = managedOption === 'yes'
 
   on('session.start', async ($, e, next) => {
+    await orgSetup($, managedOption).catch(error => $.ui.log(`${PLUGIN}: checking for managed settings failed: ${String(error)}`, { to: 'debug' }))
+    await watchWindow($, 'start').catch(error => $.ui.log(`${PLUGIN}: checking the window failed: ${String(error)}`, { to: 'debug' }))
     await $.tool.register({
       name: 'compact',
       description:
-        'Compacts this conversation like /compact <instructions>: before your next request where it can, and ' +
+        'Compacts this conversation like /compact <instructions>: before your next request where it can (after your next step where Claude Code passes the plugin\'s compaction hook over), and ' +
         'the turn goes on from the summary; otherwise once the current turn ends. The result says which. ' +
         'Load the smart-compact skill first for the rules. Runs without asking only while a grant is active ' +
         'and still judged to cover the current work; otherwise the permission mode decides (the auto-mode ' +
@@ -1065,7 +1355,10 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
-          instructions: { ...STRING, description: 'What the summary must keep: task state, decisions, next steps.' },
+          instructions: {
+            ...STRING,
+            description: 'What the summary must keep (name each item, and the form: exact, the full list) and what to leave out.',
+          },
           reason: { ...STRING, description: 'One line for the user on why now.' },
           resume: { ...STRING, description: 'Optional. What to continue with after compaction.' },
           skills: SKILLS_INPUT,
@@ -1077,13 +1370,13 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'set_compact_brief',
       description:
-        'Saves what any later compaction must keep (task, progress, decisions, next step), without compacting. ' +
+        'Saves instructions for any later compaction (what to keep and what to leave out), without compacting. ' +
         'Used by autocompact, which can run mid-turn, and by /compact. Replace it whenever a step finishes or a decision is made. ' +
         "A subagent's brief is its own, kept by its own autocompact.",
       inputSchema: {
         type: 'object',
         properties: {
-          instructions: { ...STRING, description: 'The current task state, as for compact.' },
+          instructions: { ...STRING, description: 'Instructions to the summarizer, as for compact: what to keep and what to leave out.' },
           next: {
             ...STRING,
             description:
@@ -1174,6 +1467,23 @@ export const register: Register = (on, options) => {
     const job: PendingCompact = { instructions, resume: input.resume, ...(written ? { written } : {}) }
     // The resume prompt is the next step too; without one, the next step saved before stands.
     await saveBrief($, input.instructions, undefined, input.resume ?? (await briefOf($))?.next, input.skills)
+    if (!(await read($, hooked))) {
+      // Where the hook is passed over, the in-turn autocompact gets no instructions, and it keeps the
+      // exchange that brings it out of the summary. So the instructions ride this result, and the
+      // window goes down at the next step: the compaction comes a request later, this call summarized.
+      // Should the turn end first, the compaction runs at its end, as a queued one does.
+      const note = await freshNote($)
+      const at = (await read($, steps)).index
+      await update($, armNext, () => ({ job: { ...job, delayed: true }, step: at }))
+      await update($, pending, () => null)
+      await remember($, e.tool_use_id, `Compacting after the next step · ${SHOW}`)
+      return {
+        result:
+          'Compaction runs after your next step, inside this turn. Carry on with the work: you continue from ' +
+          'the summary, and a note after it says which skills to load again.',
+        ...(note ? { context: [note] } : {}),
+      }
+    }
     const inTurn = await arm($, job).catch(error => {
       $.ui.log(`${PLUGIN}: lowering the autocompact window failed: ${String(error)}`, { to: 'debug' })
       return false
@@ -1205,11 +1515,17 @@ ${instructions}`] } : {}),
     const { instructions, next, skills } = e as unknown as { instructions: string; next?: string; skills?: unknown }
     await saveBrief($, instructions, e.agentId, next, skills)
     await remember($, e.tool_use_id, e.agentId ? 'Subagent brief saved' : `Brief saved · ${SHOW}`)
-    return {
-      result: e.agentId
-        ? 'Brief saved as this subagent\'s own. Your next autocompact keeps it.'
-        : 'Brief saved. The next compaction keeps it, including an autocompact mid-turn.',
-    }
+    if (e.agentId) return { result: 'Brief saved as this subagent\'s own. Your next autocompact keeps it.' }
+    const result = 'Brief saved. The next compaction keeps it, including an autocompact mid-turn.'
+    // Where the hook is passed over, the new brief goes into the conversation with this very
+    // result: autocompact keeps only the exchange that brings it out of the summary, and this one
+    // is behind whatever comes next.
+    const note = (await read($, hooked)) ? undefined : await freshNote($)
+    if (!note) return { result }
+    await countStep($, result.length + note.length + instructions.length, true).catch(error =>
+      $.ui.log(`${PLUGIN}: counting the step failed: ${String(error)}`, { to: 'debug' }),
+    )
+    return { result, context: [note] }
   })
 
   on('tool.call', { tool: `mcp__${PLUGIN}__request_grant` }, async ($, e) => {
@@ -1348,6 +1664,11 @@ ${instructions}`] } : {}),
     }
     context.unshift(...turnNotes)
     if (warning) context.push(warning)
+    // A fresh copy of the instructions in this step puts the next autocompact off (countStep).
+    if (e.agentId === undefined && !(await read($, hooked)))
+      await countStep($, resultChars(out) + context.join('').length, context.some(c => c.includes(STANDING_HEAD))).catch(error =>
+        $.ui.log(`${PLUGIN}: counting the step failed: ${String(error)}`, { to: 'debug' }),
+      )
     return context.length ? { ...out, context: [...(out.context ?? []), ...context] } : out
   }).catch(($, e, next) => next(e))
 
@@ -1378,6 +1699,7 @@ ${instructions}`] } : {}),
   // as the plugin's own $.ui.log skips the plugin's own hooks.
   on('ui.log', ($, e, next) => (isQuietNotice(e.text) ? next({ ...e, to: 'debug' }) : next(e)))
 
+
   on('session.end', async ($, e, next) => {
     await disarm($).catch(() => null)
     await unbind($, e.sessionId)
@@ -1387,6 +1709,7 @@ ${instructions}`] } : {}),
   // A scheduled prompt fires its original text every time. The text goes on unchanged, since
   // /loop re-enters through it, and the model reads beside it where the work stands.
   on('prompt.submit', async ($, e, next) => {
+    await undefer($).catch(error => $.ui.log(`${PLUGIN}: restoring a deferral failed: ${String(error)}`, { to: 'debug' }))
     await $.session
       .id()
       .then(id => bind($, id))
@@ -1395,13 +1718,21 @@ ${instructions}`] } : {}),
     if (e.origin.kind === 'sdk') await update($, headless, () => true)
     const watched = await (async () => {
       if (await read($, hooked)) return []
-      if ((await read($, fills)).noteAt === 0) await refreshNoteAt($)
       return watchMain($, 'prompt')
     })().catch(error => {
       $.ui.log(`${PLUGIN}: watching for compactions failed: ${String(error)}`, { to: 'debug' })
       return [] as string[]
     })
     if (watched.length) e = { ...e, context: [...(e.context ?? []), ...watched] }
+    // A fresh copy of the instructions goes out with this prompt (beside it, or appended at the last
+    // turn's end): the turn's first request is put off, as for a tool step.
+    const owed = await read($, deferNext)
+    if (owed) await update($, deferNext, () => false)
+    if (!(await read($, hooked)) && (owed || watched.some(w => w.includes(STANDING_HEAD))))
+      await deferTurnStart($, e.text.length + watched.join('').length).catch(error =>
+        $.ui.log(`${PLUGIN}: putting a compaction off failed: ${String(error)}`, { to: 'debug' }),
+      )
+    await watchWindow($, 'change').catch(error => $.ui.log(`${PLUGIN}: checking the window failed: ${String(error)}`, { to: 'debug' }))
     if (e.origin.kind !== 'scheduled-trigger') return next(e)
     const now = { at: await $.clock.now(), turn: await read($, turns), compactions: await read($, compactions) }
     const last = (await read($, firings))[e.text]
@@ -1481,7 +1812,7 @@ ${instructions}`] } : {}),
     )
   })
 
-  on('skill.prompt', async ($, e, next) => {
+  if (!managed) on('skill.prompt', async ($, e, next) => {
     const out = await next(e)
     // A load in a subagent grants that subagent alone, and never asks.
     const agentId = (await read($, loading))[e.skill]
@@ -1500,6 +1831,8 @@ ${instructions}`] } : {}),
 
   on('turn.complete', async ($, e, next) => {
     const out = await next(e)
+    if (!('agentId' in e && e.agentId))
+      await undefer($).catch(error => $.ui.log(`${PLUGIN}: restoring a deferral failed: ${String(error)}`, { to: 'debug' }))
     if ('agentId' in e && e.agentId) {
       // A subagent's run ended: what the watch kept for it goes (a teammate's next turn starts over).
       const id = e.agentId
@@ -1516,6 +1849,12 @@ ${instructions}`] } : {}),
     const warning = await checkReload($, 'end', reloadPatience).catch(() => undefined)
     if (warning) await appendNote($, warning)
     await update($, steps, () => ({ index: -1, count: 0 }))
+    // A compact call's job the turn ended before arming: it runs now, as queued.
+    const unarmed = await read($, armNext)
+    if (unarmed) {
+      await update($, armNext, () => null)
+      await update($, pending, () => unarmed.job)
+    }
     // A lowered window still standing at the turn's end saw no compaction: it runs now, as queued.
     if (await read($, armed)) await lapsed($)
     await update($, lapsedNote, () => false)
@@ -1528,10 +1867,10 @@ ${instructions}`] } : {}),
     // A queued compaction of the plugin's own follows up itself.
     if (!job && !(await read($, hooked))) {
       try {
-        const n = await read($, turns)
-        if (n % 10 === 1 || (await read($, fills)).noteAt === 0) await refreshNoteAt($)
         const notes = await watchMain($, 'end')
         if (notes.length) await appendNote($, notes.join('\n\n'))
+        // That row goes out with the next prompt, where the deferral is set (prompt.submit).
+        if (notes.some(n => n.includes(STANDING_HEAD))) await update($, deferNext, () => true)
       } catch (error) {
         $.ui.log(`${PLUGIN}: watching for compactions failed: ${String(error)}`, { to: 'debug' })
       }
@@ -1560,6 +1899,21 @@ ${instructions}`] } : {}),
         const held = await read($, armed)
         if (held && before.index >= held.step && e.messageCount < before.count) await shownInTurn($)
         else if (held && armLapsed(held.step, e.index)) await lapsed($)
+        // The request after a deferring step has had its check: the variable goes back, and the
+        // compaction comes at the next request, with that step behind the exchange it keeps.
+        const put = await read($, deferral)
+        if (put && e.index > put.step) await undefer($)
+        // A brief the plugin could not defer for: forgotten unless that step's request was compacted.
+        const missed = await read($, briefMissed)
+        if (missed >= 0 && (e.index > missed + 1 || (e.index === missed + 1 && e.messageCount >= before.count)))
+          await update($, briefMissed, () => -1)
+        // A compact call's job held for a step: the window goes down now, after this request's check,
+        // so the next request compacts. Where it cannot, the job waits for the turn's end.
+        const owedArm = await read($, armNext)
+        if (owedArm && e.index > owedArm.step) {
+          await update($, armNext, () => null)
+          if (!(await arm($, owedArm.job))) await update($, pending, () => owedArm.job)
+        }
       } catch (error) {
         $.ui.log(`${PLUGIN}: in-turn compaction step failed: ${String(error)}`, { to: 'debug' })
       }
@@ -1570,7 +1924,7 @@ ${instructions}`] } : {}),
   // Manual /compact and autocompact (which can run mid-turn) get the same rules and Claude's
   // latest brief; plugin compactions already carry fresh instructions. A subagent's own
   // autocompact gets the rules with that subagent's brief and skills.
-  on('session.compact', async ($, e, next) => {
+  if (!managed) on('session.compact', async ($, e, next) => {
     // The plugin's own compactions already carry composed instructions, and runPending follows up.
     // Nor do they show whether the hook reaches the others, which the security plugin may pass by.
     if (e.trigger === 'plugin' || (await read($, ownCompact))) return next(e)

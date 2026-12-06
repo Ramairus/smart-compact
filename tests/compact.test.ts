@@ -9,10 +9,10 @@ import {
   clip,
   isHeadlessRefusal,
   composeInstructions,
+  DROP_RULE,
   elapsed,
   firingNote,
   fingerprint,
-  noteThreshold,
   replacedHead,
   standingNote,
   grantLabel,
@@ -28,6 +28,11 @@ import {
   windowChoices,
   armWindow,
   armLapsed,
+  deferWindow,
+  estimateTokens,
+  windowWarning,
+  ORG_NOTICE,
+  ownPluginId,
   isQuietNotice,
   overflow,
   readSnapshot,
@@ -73,8 +78,10 @@ test('missing section gives nothing', () => {
 
 test('composes rules, skills and the model instructions in order', () => {
   expect(composeInstructions('- A.', ['code-standards'], ' Keep the plan. ')).toBe(
-    'Always keep, unless the instructions below say an item can go:\n- A.\n\nSkills loaded this session (keep their active rules): code-standards\n\nKeep the plan.',
+    `Always keep, unless the instructions below say an item can go:\n- A.\n\n${DROP_RULE}\n\nSkills loaded this session (keep their active rules): code-standards\n\nKeep the plan.`,
   )
+  expect(DROP_RULE).toContain('the list of user messages included')
+  expect(DROP_RULE).toContain('other facts from the same output stay')
 })
 
 test('rules with nothing after them keep the plain header', () => {
@@ -95,7 +102,8 @@ test('reads a judge verdict', () => {
 
 test('dates the brief', () => {
   expect(briefSection({ instructions: 'Phase 2 of 3.', turn: 4 }, 6)).toBe(
-    "Claude's task brief (written 2 turns ago; newer conversation wins where they differ):\nPhase 2 of 3.",
+    "Claude's instructions for this summary (its task brief, written 2 turns ago). Follow what it says to keep and what to leave out. " +
+      'Where the conversation has moved on since, take the facts from the conversation:\nPhase 2 of 3.',
   )
   expect(briefSection(null, 6)).toBe('')
 })
@@ -213,7 +221,7 @@ test('autocompact carries the saved brief', async ($, on) => {
   on('session.compact', (_$, e) => ((seen = e.instructions ?? ''), { skip: 'test' }))
   await $.tool.call({ tool: 'mcp__smart-compact__set_compact_brief', instructions: 'Auditing bundle 3 of 7; next: bundle 4.' })
   await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'Audit the bundles.', toolUses: [] }] })
-  expect(seen).toContain("Claude's task brief (written this turn")
+  expect(seen).toContain("Claude's instructions for this summary (its task brief, written this turn")
   expect(seen).toContain('Auditing bundle 3 of 7')
 })
 
@@ -846,6 +854,8 @@ test('once $.session.compact has worked, the instructions are not written beside
   on('session.id', () => ({ value: 'A' }))
   on('prompt.submit', (_$, e) => ({ text: e.text }))
   on('session.compact', (_$, e) => (seen.push(e.instructions ?? ''), { messages: MESSAGES }))
+  await hookRuns($)
+  seen.length = 0
   await $.skill.prompt(SKILL_GRANT)
   await $.prompt.submit({ text: 'run the audit', origin: { kind: 'composer' } })
   const first = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
@@ -913,14 +923,13 @@ test('a skill grant toasts only when no dialog asked for it', { options: { grant
   expect(toasts).toEqual(['Compact permission granted for skill bundle-audit'])
 })
 
+const RULES_TEXT = ['## Always keep', '', '- Keep the module map.', ''].join('\n')
+
 // Where an organization manages Claude Code, its security plugin sends session.compact past
 // this plugin: the tests below never raise session.compact, as there.
 const BREAKDOWN = { isAutoCompactEnabled: true, autoCompactThreshold: 400_000 }
 
-test('the instructions go in from the lower of autocompact and idle compaction', () => {
-  expect(noteThreshold(400_000, 200_000)).toBe(200_000)
-  expect(noteThreshold(160_000, 200_000)).toBe(112_000)
-  expect(noteThreshold(undefined, 150_000)).toBe(150_000)
+test('a note is told apart by what its instructions say', () => {
   expect(fingerprint({ a: 1 })).toBe(fingerprint({ a: 1 }))
   expect(fingerprint({ a: 1 })).not.toBe(fingerprint({ a: 2 }))
   expect(standingNote('Keep the plan.')).toContain('Nothing to do now')
@@ -955,40 +964,41 @@ test('a typed /compact carries the instructions where the hook is passed over, a
   expect(forks.toasts).toEqual([])
 })
 
-test('where the hook is passed over, the instructions go in beside a prompt once near a compaction', async ($, on) => {
+test('where the hook is passed over, every new brief brings the instructions with its own result', async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   const user = { origin: { kind: 'user' } as PromptOrigin }
-  forks.usage = { context: { tokens: 120_000, breakdown: BREAKDOWN } }
-  await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 3 of 7.' })
+  forks.usage = { context: { tokens: 20_000, breakdown: BREAKDOWN } }
+  // However far off a compaction is: autocompact keeps the exchange that brings it out of the
+  // summary, so the copy must already be behind it.
+  const saved = await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 3 of 7.' })
+  expect(saved.context?.join('')).toContain('Instructions for the next compaction')
+  expect(saved.context?.join('')).toContain('Bundle 3 of 7.')
   await $.turn.complete(TURN)
+  expect(forks.notes).toEqual([])
+  // Unchanged instructions are not written again; a new brief is, with its own result again.
   await $.prompt.submit({ text: 'a', ...user })
   expect(beside.at(-1)).toEqual([])
-  forks.usage = { context: { tokens: 250_000, breakdown: BREAKDOWN } }
-  await $.turn.complete(TURN)
-  // Not appended at the turn's end: such a row waits for the next prompt.
-  expect(forks.notes).toEqual([])
+  const again = await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 3 of 7.' })
+  expect(again.context).toBeUndefined()
+  const next = await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 4 of 7.' })
+  expect(next.context?.join('')).toContain('Bundle 4 of 7.')
   await $.prompt.submit({ text: 'b', ...user })
-  expect(beside.at(-1)!.join('')).toContain('Instructions for the next compaction')
-  expect(beside.at(-1)!.join('')).toContain('Bundle 3 of 7.')
-  // Unchanged instructions are not written again; a new brief is.
-  await $.prompt.submit({ text: 'c', ...user })
   expect(beside.at(-1)).toEqual([])
-  await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 4 of 7.' })
-  await $.prompt.submit({ text: 'd', ...user })
-  expect(beside.at(-1)!.join('')).toContain('Bundle 4 of 7.')
 })
 
-test('the instructions also go in beside a tool result once the fill crosses mid-turn', async ($, on) => {
+test('without a brief, the rules go in once, at the first prompt or tool result', async ($, on) => {
   const forks = engine(on)
+  const beside = prompts(on)
+  forks.rules = RULES_TEXT
   on('tool.call', (_$, e) => (e.tool === 'Read' ? { result: 'file' } : { deny: 'unexpected' }))
-  forks.usage = { context: { tokens: 120_000, breakdown: BREAKDOWN } }
-  await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 3 of 7.' })
-  await $.turn.complete(TURN)
+  forks.usage = { context: { tokens: 20_000, breakdown: BREAKDOWN } }
+  const first = await $.tool.call(READ)
+  expect(first.context?.join('')).toContain('Instructions for the next compaction')
+  expect(first.context?.join('')).toContain('Keep the module map.')
   expect((await $.tool.call(READ)).context).toBeUndefined()
-  forks.usage = { context: { tokens: 210_000, breakdown: BREAKDOWN } }
-  expect((await $.tool.call(READ)).context?.join('')).toContain('Instructions for the next compaction')
-  expect((await $.tool.call(READ)).context).toBeUndefined()
+  await $.prompt.submit({ text: 'a', origin: { kind: 'user' } as PromptOrigin })
+  expect(beside.at(-1)).toEqual([])
 })
 
 test('after a compaction the plugin did not shape, the note gives the brief back', async ($, on) => {
@@ -1003,6 +1013,7 @@ test('after a compaction the plugin did not shape, the note gives the brief back
   const note = forks.notes.join('')
   expect(note).toContain('The conversation was just compacted.')
   expect(note).toContain('may have lost your task brief')
+  expect(note).toContain('Check that the summary has what the brief says to keep')
   expect(note).toContain('Bundle 3 of 7; next: bundle 4.')
   expect(forks.toasts).toEqual(["Compacted · Claude's task brief handed back"])
   await $.turn.complete(TURN)
@@ -1080,11 +1091,14 @@ test("the plugin's own compaction does not switch off what makes up for a passed
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await $.turn.complete(TURN)
   await forks.clock.advance(1000)
-  // The plugin's own shows at the next turn's end, and needs no second note.
+  // The plugin's own shows at the next turn's end and needs no note of its own, only a copy of the
+  // instructions for the next compaction, which its summary took with it.
   const before = forks.notes.length
   forks.usage = { context: {} }
   await $.turn.complete(TURN)
-  expect(forks.notes.length).toBe(before)
+  const added = forks.notes.slice(before).join('')
+  expect(added).not.toContain('just compacted')
+  expect(added).toContain('Instructions for the next compaction')
   // An autocompact the security plugin passed by, after the plugin's own compaction.
   forks.head[''] = SUMMARY + ' of an autocompact.'
   forks.usage = { context: {} }
@@ -1092,22 +1106,30 @@ test("the plugin's own compaction does not switch off what makes up for a passed
   expect(beside.at(-1)!.join('')).toContain('may have lost your task brief')
 })
 
-test('right after a compaction the instructions are not written again', async ($, on) => {
+test('right after a compaction the instructions go in again, with the brief given back', async ($, on) => {
   const forks = engine(on)
+  forks.rules = RULES_TEXT
   const beside = prompts(on)
   const user = { origin: { kind: 'user' } as PromptOrigin }
   forks.usage = { context: { tokens: 250_000, breakdown: BREAKDOWN } }
   await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 3 of 7.' })
   await $.turn.complete(TURN)
   await $.prompt.submit({ text: 'a', ...user })
-  expect(beside.at(-1)!.join('')).toContain('Instructions for the next compaction')
+  expect(beside.at(-1)).toEqual([])
   await $.turn.complete(TURN)
   // Compacted: the fill is unknown until the next response.
   forks.head[''] = SUMMARY + '.'
   forks.usage = { context: { breakdown: BREAKDOWN } }
   await $.prompt.submit({ text: 'b', ...user })
-  expect(beside.at(-1)!.join('')).toContain('The conversation was just compacted.')
-  expect(beside.at(-1)!.join('')).not.toContain('Instructions for the next compaction')
+  const note = beside.at(-1)!.join('')
+  expect(note).toContain('The conversation was just compacted.')
+  expect(note).toContain('The brief is given back in the instructions below.')
+  expect(note).toContain('Instructions for the next compaction')
+  expect(note).toContain('Keep the module map.')
+  // The brief once, in the instructions, not repeated in the note above them.
+  expect(note.split('Bundle 3 of 7.').length - 1).toBe(1)
+  await $.prompt.submit({ text: 'c', ...user })
+  expect(beside.at(-1)).toEqual([])
 })
 
 test('a typed /compact that shows only at a later check is still noted as typed', async ($, on) => {
@@ -1246,6 +1268,12 @@ test('a lowered window lapses at the step after next', () => {
   expect(armLapsed(3, 5)).toBe(true)
 })
 
+// The plugin's session.compact hook sees an autocompact it did not start: from then on it knows the
+// hook runs (a personal setup), and compact lowers the window at once. A test answers the event.
+async function hookRuns($: Engine) {
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+}
+
 // A session whose autocompact window follows CLAUDE_CODE_AUTO_COMPACT_WINDOW at once, with a
 // threshold 33k under it, as Claude Code 2.1.332 does; `set` keeps every write of the variable.
 function windowEnv(forks: ReturnType<typeof engine>, on: On, tokens = 300_000) {
@@ -1263,27 +1291,30 @@ function windowEnv(forks: ReturnType<typeof engine>, on: On, tokens = 300_000) {
   return env
 }
 
-test('compact lowers the window, and a compaction the hook never saw puts it back and owes the note', { options: { grantCheck: 'trust' } }, async ($, on) => {
+test('where the hook is passed over, compact writes its instructions with its own result and lowers the window a step later', { options: { grantCheck: 'trust' } }, async ($, on) => {
   const forks = engine(on)
   const env = windowEnv(forks, on)
   steps(on)
   await $.skill.prompt(SKILL_GRANT)
   await step($, 0, 40)
   const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, resume: 'bundle 4' })
-  expect(call.result).toContain('before your next request')
-  // Nothing beside the call: the compaction keeps it after the summary, unread by the summarizer.
-  expect(call.context).toBeUndefined()
+  expect(call.result).toContain('after your next step')
+  // The instructions ride this result: the compaction comes a request later, with this call summarized.
+  expect(call.context?.join('') ?? '').toContain('Instructions for the next compaction')
+  expect(env.value).toBeUndefined()
+  // The request after the call has had its check: the window goes down for the one after it.
+  await step($, 1, 42)
   expect(env.value).toBe('332000')
-  // The request after the compaction carries the summary and the kept messages alone.
-  await step($, 1, 4)
+  // That one carries the summary and the kept messages alone.
+  await step($, 2, 4)
   expect(env.value).toBeUndefined()
   expect(forks.toasts).toContain('Compacted inside the turn')
   const next = await $.tool.call(READ)
   expect(next.context?.join('') ?? '').toContain('The conversation was just compacted.')
   expect(next.context?.join('') ?? '').toContain('Continue with: bundle 4')
-  // The hook was passed over: the brief comes back whole, and the call outranks the summary.
+  // The hook was passed over: the brief comes back. The call was summarized, so nothing says it outranks the summary.
   expect(next.context?.join('') ?? '').toContain('may have lost your task brief')
-  expect(next.context?.join('') ?? '').toContain('the call and its instructions are right')
+  expect(next.context?.join('') ?? '').not.toContain('the call and its instructions are right')
   // Nothing is left for the turn's end: no queued compaction, no second note.
   const before = forks.notes.length
   await $.turn.complete(TURN)
@@ -1296,6 +1327,7 @@ test("where the hook runs, the in-turn autocompact carries the compact call's in
   const env = windowEnv(forks, on)
   const seen: string[] = []
   on('session.compact', (_$, e) => (seen.push(e.instructions ?? ''), { messages: MESSAGES }))
+  await hookRuns($)
   await $.skill.prompt(SKILL_GRANT)
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, instructions: 'Bundle 3 of 7 done.' })
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
@@ -1310,6 +1342,8 @@ test("a lowered window that brought no compaction by the turn's end is put back,
   const env = windowEnv(forks, on)
   const seen: string[] = []
   on('session.compact', (_$, e) => (seen.push(e.instructions ?? ''), { messages: MESSAGES }))
+  await hookRuns($)
+  seen.length = 0
   await $.skill.prompt(SKILL_GRANT)
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   expect(env.value).toBe('332000')
@@ -1327,6 +1361,8 @@ test("where the threshold cannot go under the fill, compact queues for the turn'
   on('env.set', (_$, e) => (env.set.push(e.value), { value: {} }))
   // A floor: the window stays where it was whatever the variable says.
   forks.usage = { context: { tokens: 60_000, breakdown: { isAutoCompactEnabled: true, rawMaxTokens: 500_000, autoCompactThreshold: 467_000 } } }
+  on('session.compact', () => ({ messages: MESSAGES }))
+  await hookRuns($)
   await $.skill.prompt(SKILL_GRANT)
   const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   expect(call.result).toContain('Compaction queued for the end of this turn')
@@ -1354,8 +1390,9 @@ test('a request with fewer messages shows the compaction where nothing else did'
   await $.skill.prompt(SKILL_GRANT)
   await step($, 0, 40)
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
+  await step($, 1, 42)
   expect(env.value).toBe('332000')
-  await step($, 1, 3)
+  await step($, 2, 3)
   expect(env.value).toBeUndefined()
   expect((await $.tool.call(READ)).context?.join('') ?? '').toContain('The conversation was just compacted.')
 })
@@ -1368,6 +1405,7 @@ test('a lowered window lapses at the step after next, and Claude is told to end 
   await step($, 0, 40)
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await step($, 1, 42)
+  await step($, 2, 44)
   expect(env.value).toBe('332000')
   // A tool call of the response to that request: the compaction did not come.
   expect((await $.tool.call(READ)).context?.join('') ?? '').toContain('End the turn now.')
@@ -1383,7 +1421,22 @@ test('the turn.step backstop alone puts a lowered window back', { options: { gra
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await step($, 1, 42)
   await step($, 2, 44)
+  await step($, 3, 46)
   expect(env.value).toBeUndefined()
+})
+
+test('where the hook is passed over and the turn ends before the next step, the compaction runs at its end', { options: { grantCheck: 'trust' } }, async ($, on) => {
+  const forks = engine(on)
+  const env = windowEnv(forks, on)
+  const ran: string[] = []
+  on('command.run', (_$, e) => (ran.push(e.args), {}))
+  on('session.compact', (_$, e) => (ran.push(e.instructions ?? ''), { messages: MESSAGES }))
+  await $.skill.prompt(SKILL_GRANT)
+  await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, instructions: 'Bundle 5 done.' })
+  expect(env.value).toBeUndefined()
+  await $.turn.complete(TURN)
+  await forks.clock.advance(1000)
+  expect(ran.join('')).toContain('Bundle 5 done.')
 })
 
 // Skills after a compaction: Claude loads them again itself; the plugin warns once if it did not.
@@ -1506,4 +1559,234 @@ test("only the engine's notices the user has nothing to act on go to the debug l
   // A hook the plugin does not make up for still shows.
   expect(isQuietNotice('its tool.call hook was skipped. "x" runs first.')).toBe(false)
   expect(isQuietNotice('smart-compact: compaction failed: x')).toBe(false)
+})
+
+// Case 3: a brief saved in the step that brings an autocompact. Where the hook is passed over, its
+// instructions ride that step, which autocompact keeps out of the summary; the plugin puts the
+// compaction off by one request instead.
+test('a deferral raises the window just past the projected fill', () => {
+  expect(deferWindow(470_000, 500_000, 467_000)).toBe(505_000)
+  expect(deferWindow(400_000, 500_000, 467_000)).toBeUndefined()
+  expect(estimateTokens(3_000)).toBe(1_000)
+})
+
+// Two variables by name, a threshold 33k under the window, autocompact off while the other is '1'.
+function deferEnv(
+  forks: ReturnType<typeof engine>,
+  on: On,
+  opts: { tokens: number; window: number; source: string; off?: boolean; limit?: number },
+) {
+  const vars: Record<string, string | undefined> = {}
+  const writes: [string, string | undefined][] = []
+  on('env.set', (_$, e) => ((vars[e.name] = e.value), writes.push([e.name, e.value]), { value: {} }))
+  forks.usage = {
+    get context() {
+      const set = vars.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+      const window = set && opts.source !== 'auto' ? Number(set) : opts.window
+      return {
+        tokens: opts.tokens,
+        // The model's own limit: the window itself where that is its source, else a larger model's.
+        window: opts.limit ?? (opts.source === 'auto' ? opts.window : 1_000_000),
+        breakdown: {
+          isAutoCompactEnabled: opts.off === false || vars.DISABLE_AUTO_COMPACT !== '1',
+          rawMaxTokens: window,
+          autoCompactThreshold: window - 33_000,
+          autocompactSource: opts.source,
+        },
+      }
+    },
+  }
+  return { vars, writes }
+}
+
+// Steps, and a Read whose result is `size` characters long.
+function bigRead(on: On, size: number) {
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'stop', stopReason: 'end_turn', usage: null } as never
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  on('tool.call', { tool: 'Read' }, () => ({ result: 'x'.repeat(size) }))
+}
+
+test('where autocompact cannot be switched off, a brief saved in a step that reaches the threshold raises the window for one request', async ($, on) => {
+  const forks = engine(on)
+  const env = deferEnv(forks, on, { tokens: 455_000, window: 500_000, source: 'settings', off: false })
+  bigRead(on, 30_000)
+  await step($, 0, 40)
+  const saved = await $.tool.call({ tool: SET_BRIEF, instructions: 'Keep the latency table word for word.' })
+  expect(saved.context?.join('')).toContain('Keep the latency table word for word.')
+  expect(env.vars.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+  // The sibling read in the same step carries the conversation past the threshold.
+  await $.tool.call(READ)
+  expect(Number(env.vars.CLAUDE_CODE_AUTO_COMPACT_WINDOW)).toBeGreaterThan(500_000)
+  // The request after the step has had its check: the window goes back.
+  await step($, 1, 44)
+  expect(env.vars.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+  // Switching autocompact off was tried first and put back, as it did not take.
+  expect(env.writes).toEqual([
+    ['DISABLE_AUTO_COMPACT', '1'],
+    ['DISABLE_AUTO_COMPACT', undefined],
+    ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', env.writes[2]![1]],
+    ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', undefined],
+  ])
+})
+
+test("where the window is the model's own limit, autocompact is switched off for one request", async ($, on) => {
+  const forks = engine(on)
+  const env = deferEnv(forks, on, { tokens: 158_000, window: 200_000, source: 'auto' })
+  bigRead(on, 30_000)
+  await step($, 0, 40)
+  await $.tool.call(READ)
+  // Nothing without a brief in the step.
+  expect(env.writes).toEqual([])
+  await step($, 1, 44)
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Keep the batch ids.' })
+  await $.tool.call(READ)
+  expect(env.vars.DISABLE_AUTO_COMPACT).toBe('1')
+  expect(env.vars.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+  // A turn that ends first puts it back too.
+  await $.turn.complete(TURN)
+  expect(env.vars.DISABLE_AUTO_COMPACT).toBeUndefined()
+})
+
+test('with no room under the limit nothing is put off, and the note after the compaction says the brief missed it', async ($, on) => {
+  const forks = engine(on)
+  const beside = prompts(on)
+  const fill = { tokens: 192_000, window: 200_000, source: 'auto' }
+  const env = deferEnv(forks, on, fill)
+  bigRead(on, 6_000)
+  await step($, 0, 40)
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Keep the batch ids.' })
+  await $.tool.call(READ)
+  expect(env.writes).toEqual([])
+  // That step's request was compacted: fewer messages, a smaller fill, a new summary.
+  await step($, 1, 4)
+  fill.tokens = 20_000
+  forks.head[''] = SUMMARY + ' written without the new brief.'
+  await $.turn.complete(TURN)
+  await $.prompt.submit({ text: 'next', origin: { kind: 'user' } as PromptOrigin })
+  const note = (beside.at(-1) ?? []).join('') + forks.notes.join('')
+  expect(note).toContain('it kept out of the summary')
+})
+
+test('a miss whose step brought no compaction is forgotten', async ($, on) => {
+  const forks = engine(on)
+  const beside = prompts(on)
+  const fill = { tokens: 192_000, window: 200_000, source: 'auto' }
+  deferEnv(forks, on, fill)
+  bigRead(on, 6_000)
+  await step($, 0, 40)
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Keep the batch ids.' })
+  await $.tool.call(READ)
+  await step($, 1, 44)
+  await $.turn.complete(TURN)
+  // A compaction later on, not in that step's request.
+  fill.tokens = 20_000
+  forks.head[''] = SUMMARY + ' much later.'
+  await $.prompt.submit({ text: 'next', origin: { kind: 'user' } as PromptOrigin })
+  const note = (beside.at(-1) ?? []).join('') + forks.notes.join('')
+  expect(note).toContain('The conversation was just compacted.')
+  expect(note).not.toContain('it kept out of the summary')
+})
+
+test('a set window is put off by switching autocompact off first, with no estimate of the step needed', async ($, on) => {
+  const forks = engine(on)
+  const env = deferEnv(forks, on, { tokens: 455_000, window: 500_000, source: 'settings' })
+  bigRead(on, 30_000)
+  await step($, 0, 40)
+  await $.tool.call({ tool: SET_BRIEF, instructions: 'Keep the latency table word for word.' })
+  await $.tool.call(READ)
+  expect(env.vars.DISABLE_AUTO_COMPACT).toBe('1')
+  expect(env.vars.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+  await step($, 1, 44)
+  expect(env.vars.DISABLE_AUTO_COMPACT).toBeUndefined()
+})
+
+test('a note beside a prompt puts that turn\'s first request off, and its first step puts it back', async ($, on) => {
+  const forks = engine(on)
+  forks.rules = RULES_TEXT
+  prompts(on)
+  const env = deferEnv(forks, on, { tokens: 120_000, window: 200_000, source: 'auto' })
+  bigRead(on, 3_000)
+  // The first prompt of a stretch carries the rules.
+  await $.prompt.submit({ text: 'start', origin: { kind: 'user' } as PromptOrigin })
+  expect(env.vars.DISABLE_AUTO_COMPACT).toBe('1')
+  await step($, 0, 41)
+  expect(env.vars.DISABLE_AUTO_COMPACT).toBeUndefined()
+  // No fresh note at the next prompt: nothing is put off.
+  await $.turn.complete(TURN)
+  const before = env.writes.length
+  await $.prompt.submit({ text: 'again', origin: { kind: 'user' } as PromptOrigin })
+  expect(env.writes.length).toBe(before)
+})
+
+test('a window set close to the model\'s limit is warned about once', async () => {
+  expect(windowWarning(190_000, 157_000, 200_000)).toContain('leaves 43k under')
+  expect(windowWarning(190_000, 157_000, 200_000)).toContain('A window of 183k or less')
+  expect(windowWarning(160_000, 127_000, 200_000)).toBeUndefined()
+})
+
+test('changing the window to one close to the limit warns at the next prompt, once', async ($, on) => {
+  const forks = engine(on)
+  const fill = { tokens: 20_000, window: 160_000, source: 'settings', limit: 200_000 }
+  deferEnv(forks, on, fill)
+  prompts(on)
+  const user = { origin: { kind: 'user' } as PromptOrigin }
+  await $.prompt.submit({ text: 'a', ...user })
+  expect(forks.toasts.filter(t => t.includes('autocompact window'))).toEqual([])
+  fill.window = 190_000
+  await $.prompt.submit({ text: 'b', ...user })
+  expect(forks.toasts.filter(t => t.includes('autocompact window')).length).toBe(1)
+  await $.prompt.submit({ text: 'c', ...user })
+  expect(forks.toasts.filter(t => t.includes('autocompact window')).length).toBe(1)
+})
+
+test('a process that finds these instructions in the conversation already writes no copy and puts nothing off', async ($, on) => {
+  const forks = engine(on)
+  forks.rules = RULES_TEXT
+  const env = deferEnv(forks, on, { tokens: 120_000, window: 200_000, source: 'auto' })
+  bigRead(on, 3_000)
+  // As after a headless turn or a resume: the copy an earlier process wrote is in the conversation.
+  forks.head[''] = [
+    'Earlier turns.',
+    '[smart-compact] Instructions for the next compaction of this conversation. ... ',
+    'Always keep:\n- Keep the module map.',
+    "Claude's instructions for this summary (its task brief, written 3 turns ago). Follow what it says to keep and what to leave out. " +
+      'Where the conversation has moved on since, take the facts from the conversation:\nBundle 3 of 7.',
+  ].join('\n')
+  await step($, 0, 40)
+  const saved = await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 3 of 7.' })
+  expect(saved.context).toBeUndefined()
+  expect(env.writes).toEqual([])
+  // A new brief is not in the conversation: it brings its copy, and the deferral.
+  const next = await $.tool.call({ tool: SET_BRIEF, instructions: 'Bundle 4 of 7.' })
+  expect(next.context?.join('')).toContain('Bundle 4 of 7.')
+  expect(env.vars.DISABLE_AUTO_COMPACT).toBe('1')
+})
+
+test('told the setup is organization-managed, the plugin leaves out the hooks that would be passed over', { options: { managed: 'yes' } }, async ($, on) => {
+  const forks = engine(on)
+  const env = windowEnv(forks, on)
+  steps(on)
+  on('session.compact', () => ({ messages: MESSAGES }))
+  // Its hook would have marked the hook as running; left out, the compact call keeps the workaround.
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+  await $.skill.prompt(SKILL_GRANT)
+  await step($, 0, 40)
+  const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
+  expect(call.result).toContain('after your next step')
+  expect(env.value).toBeUndefined()
+})
+
+test('the organization notice, and the plugin finding its own installed id to set its option', () => {
+  expect(ORG_NOTICE).toContain('managed by an organization')
+  const list = JSON.stringify([
+    { id: 'canva@synced', installPath: 'C:\\Users\\a\\.claude\\plugins\\synced\\canva' },
+    { id: 'smart-compact@smart-compact', installPath: 'C:\\Users\\a\\.claude\\plugins\\cache\\smart-compact\\smart-compact\\0.9.0' },
+    { id: 'cc-plugin-sec-default@builtin' },
+  ])
+  expect(ownPluginId(list, 'c:/users/a/.claude/plugins/cache/smart-compact/smart-compact/0.9.0/')).toBe('smart-compact@smart-compact')
+  // A copy loaded from a folder of its own is no installed plugin: nothing to set.
+  expect(ownPluginId(list, 'C:/Users/a/IdeaProjects/smart-compact')).toBeUndefined()
+  expect(ownPluginId('not json', 'x')).toBeUndefined()
 })
