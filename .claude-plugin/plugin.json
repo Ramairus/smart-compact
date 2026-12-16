@@ -1,6 +1,6 @@
 {
   "name": "smart-compact",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Lets Claude compact its own context with your approval, and adds its keep rules to every compaction.",
   "author": {
     "name": "Ramairus"
@@ -40,6 +40,12 @@
       "title": "Skill reload patience (tool calls)",
       "description": "After a compaction, how many other tool calls Claude may make before it is warned about skills it hasn't loaded again; 0 warns at the first.",
       "default": 0
+    },
+    "briefCheck": {
+      "type": "string",
+      "title": "Brief check model",
+      "description": "After a compaction whose brief has keep or leave-out lists, a model compares the summary with them beside the work, shows you a one-line report, and tells Claude what was lost. A model alias or id (haiku), or off.",
+      "default": "haiku"
     },
     "managed": {
       "type": "string",
