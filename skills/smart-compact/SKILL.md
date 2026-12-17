@@ -23,7 +23,7 @@ Five parts, each with its own job:
 
 | Part | What goes in it | Who reads it |
 | --- | --- | --- |
-| `context` | Your standing context: the task and which files hold its state, what was decided and why, constraints, open questions, dead ends not to retry | You, word for word, after every compaction. The summarizer, and subagents you start, read it too |
+| `context` | Your standing context: the task and which files hold its state, what was decided and why, constraints, open questions, dead ends not to retry | You, word for word, after every compaction. The summarizer reads it too |
 | `keep` | What the summary must copy from this conversation: exact text that no file holds | The summarizer; then the summary is checked against it |
 | `drop` | What the summary must not mention | The summarizer; then the summary is checked against it |
 | `next` | What the next `/loop` or scheduled firing should start with | You, beside that firing's prompt |

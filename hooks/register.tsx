@@ -277,17 +277,6 @@ export function briefReadout(saved: Brief | null, now: number, subagent = false)
   )
 }
 
-// What a subagent is told of the brief of the loop that spawned it: the standing context only.
-// Keep and leave-out name that loop's conversation, which the subagent never saw.
-export function inheritedBrief(saved: Brief | null): string {
-  const text = saved?.context.trim()
-  if (!text) return ''
-  return (
-    '[smart-compact] The task brief of the conversation that started you, for context. It is not yours: ' +
-    `your own brief, if your work runs long, is set with set_compact_brief.\n${text}`
-  )
-}
-
 // What comes back after every compaction: the standing brief word for word, since a summary may
 // paraphrase or lose it. Keep and leave-out were the summarizer's, and are not repeated.
 export function briefBack(saved: Brief | null): string {
@@ -2087,7 +2076,7 @@ export const register: Register = (on, options) => {
             ...STRING,
             description:
               'Your standing context, as you would brief someone taking the work over: what the task is and which files hold its state, what was decided and why, constraints, open questions, dead ends not to retry. ' +
-              'Comes back to you word for word after every compaction, and subagents you start are shown it. What the summary should keep or leave out goes in `keep` and `drop`, not here.',
+              'Comes back to you word for word after every compaction. What the summary should keep or leave out goes in `keep` and `drop`, not here.',
           },
           keep: {
             type: 'array',
@@ -2437,11 +2426,9 @@ ${instructions}`] } : {}),
   }).catch(($, e, next) => next(e))
 
   // A subagent starts with its own copy of the grant of the loop that spawned it, so it
-  // never needs a dialog for work that loop was already allowed to do.
+  // never needs a dialog for work that loop was already allowed to do. It does not get that loop's brief.
   on('agent.spawn', async ($, e, next) => {
-    // The spawning loop's standing brief goes with the task, as context the subagent does not own.
-    const inherited = typeof e.prompt === 'string' ? inheritedBrief(await briefOf($, e.parentAgentId)) : ''
-    const out = await next(inherited ? { ...e, prompt: `${e.prompt}\n\n${inherited}` } : e)
+    const out = await next(e)
     const held = await grantOf($, e.parentAgentId)
     if (out.agentId && held) await setGrant($, held, out.agentId)
     return out

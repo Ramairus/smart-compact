@@ -16,7 +16,6 @@ import {
   briefSection,
   briefReadout,
   hasBrief,
-  inheritedBrief,
   inLatestView,
   mergeBrief,
   checkNote,
@@ -826,16 +825,13 @@ test('briefCheck off runs no check', { options: { briefCheck: 'off' } }, async (
   expect(asked).toBe(0)
 })
 
-test('a subagent is shown the standing brief of the loop that started it, not its lists', async ($, on) => {
+test('a subagent is not shown the brief of the loop that started it', async ($, on) => {
   engine(on)
   let prompt = ''
   on('agent.spawn', (_$, e) => ((prompt = e.prompt), { model: 'm', agentId: 'sub1' }))
   await $.tool.call({ tool: SET_BRIEF, context: 'The user chose Postgres over SQLite.', drop: ['the log'] })
   await $.agent.spawn({ prompt: 'Scan module A.' })
-  expect(prompt).toContain('Scan module A.\n\n[smart-compact] The task brief of the conversation that started you')
-  expect(prompt).toContain('The user chose Postgres over SQLite.')
-  expect(prompt).not.toContain('the log')
-  expect(inheritedBrief(null)).toBe('')
+  expect(prompt).toBe('Scan module A.')
 })
 
 test("a subagent's compaction note goes to its own conversation", async ($, on) => {
