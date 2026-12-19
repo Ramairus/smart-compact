@@ -71,22 +71,12 @@ export type PendingCompact = {
 // compaction it is for, and the main loop's step index and message count when it was lowered.
 export type Armed = { prior?: string; job: PendingCompact; step: number; count: number }
 
-// One main-loop step's tool results, in estimated tokens, whether one of them carried a fresh copy
-// of the plugin's instructions (a step that brings an autocompact keeps them out of the summary), and
-// whether switching autocompact off was tried in it and did not take.
-export type StepAdds = { index: number; tokens: number; note: boolean; offTried?: boolean }
 
-// An autocompact put off by one request so the step that saved a brief is summarized: the variable
-// changed (the window raised, or autocompact switched off), its value before, and the step.
-export type Deferral = { how: 'window' | 'off'; prior?: string; step: number }
 
 // The main loop's latest step this turn (-1 before the first) and how many messages it carried
 // (the last turn's latest, before the first: a turn's first request is compared with it).
 export type Steps = { index: number; count: number }
 
-// The main conversation's context fill at the last reading, and the highest since its opening
-// message was last compared.
-export type Fills = { last: number; peak: number }
 
 // One project's answers to skills' grant requests that hold for every load.
 export type SkillChoices = { always: string[]; never: string[] }
@@ -162,21 +152,9 @@ declare module 'claude-code' {
       interactive: boolean
       ownCompact: boolean
       windowOffer: 'idle' | 'due' | 'done'
-      heads: Record<string, string>
-      fills: Fills
-      noted: string
-      checks: Record<string, number>
-      composed: string
-      expected: '' | 'own' | 'typed'
       armed: Armed | null
       folded: { at: number; turn: number } | null
       steps: Steps
-      stepAdds: StepAdds
-      deferral: Deferral | null
-      briefMissed: number
-      deferNext: boolean
-      armNext: { job: PendingCompact; step: number } | null
-      lastWindow: string
       owedNote: PendingCompact | null
       lapsedNote: '' | 'next' | 'end'
       reloads: Record<string, Owed>

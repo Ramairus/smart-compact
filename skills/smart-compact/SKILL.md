@@ -112,7 +112,6 @@ Then do what the result says:
 
 - The 10 most recent outputs stay (`keep_recent`), as do errors, short results and the plugin's own calls. `tools` limits it to some tools.
 - A cleared output is gone until you run the call again. Write down what the next steps need from it first.
-- Where an organization manages Claude Code it refuses: use `compact` with `clear` (`true`, or `{ keep_recent, tools }`).
 
 ## Permission
 
@@ -138,11 +137,11 @@ If the line is still in the text you were given, the plugin did not see the load
 
 ## Organizations
 
-Where an organization manages Claude Code, its security plugin keeps this one from shaping skill loads and the compactions it did not start. The plugin writes its instructions into the conversation instead (notes headed "[smart-compact] Instructions for the next compaction", which need nothing from you). What is left to you:
+Where an organization manages Claude Code and has not enabled this plugin itself, Claude Code skips the plugin's hooks: summaries are written without the rules and your brief, and skill request lines are not read. Then:
 
 - Pass on skill request lines (see "Skill requests").
-- Compact with `compact` at natural boundaries, before autocompact would: summaries follow it better than the written notes.
-- After a compaction you did not request, load the skills you were using again.
+- After any compaction, read your brief back with `get_compact_brief` and load the skills you were using again.
+- Tell the user once that the repository's ORGANIZATIONS.md has the setup that fixes it.
 
 ## Subagents
 
