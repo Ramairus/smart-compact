@@ -176,6 +176,17 @@ export function hasBrief(saved: Brief | null | undefined): saved is Brief {
   return Boolean(saved && (saved.context.trim() || saved.keep?.length || saved.drop?.length))
 }
 
+// Why a compact call can't run, or "" when it can. The brief has one way in, set_compact_brief,
+// so that an autocompact, which takes no arguments, finds the same brief a compact call would.
+export const COMPACT_NO_BRIEF =
+  'No compaction: no brief is saved. Save one with set_compact_brief (`context` at least), then call compact again.'
+export const COMPACT_BRIEF_ARGS =
+  'No compaction: compact takes no brief parts. Save them with set_compact_brief, then call compact again with `reason` (and `resume`, `clear`) only.'
+export function compactRefusal(input: Record<string, unknown>, saved: Brief | null | undefined): string {
+  if (['context', 'instructions', 'keep', 'drop', 'skills'].some(key => input[key] !== undefined)) return COMPACT_BRIEF_ARGS
+  return saved?.context.trim() ? '' : COMPACT_NO_BRIEF
+}
+
 // A brief with `patch` applied: a part left out stays as saved, an empty string or list clears it.
 // `turn` dates the save.
 export function mergeBrief(saved: Brief | null, patch: BriefPatch, turn: number): Brief {
@@ -1550,7 +1561,7 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'compact',
       description:
-        'Compacts this conversation like /compact <instructions>: before your next request where it can, and ' +
+        'Compacts this conversation from the brief saved with set_compact_brief: save or update the brief first, since this call takes no brief parts and refuses when none is saved. It runs before your next request where it can, and ' +
         'the turn goes on from the summary; if the turn ends first, as the next turn starts, which the plugin starts at once; otherwise once the current turn ends. The result says which. ' +
         'Load the smart-compact skill first for the rules. Runs without asking only while a grant is active ' +
         'and still judged to cover the current work; otherwise the permission mode decides (the auto-mode ' +
@@ -1559,28 +1570,11 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
-          context: {
-            ...STRING,
-            description:
-              "The standing context: what the task is, what was decided and why, constraints. Replaces the saved brief's `context`, so include what of those still applies. " +
-              'Items for the summary to keep or leave out go in `keep` and `drop`.',
-          },
           reason: { ...STRING, description: 'One line for the user on why now.' },
-          resume: { ...STRING, description: 'Optional. What to continue with after compaction.' },
-          keep: {
-            type: 'array',
-            items: STRING,
-            description: 'Optional. Items this summary must carry; replaces the brief\'s keep list. Left out, the saved list applies.',
-          },
-          drop: {
-            type: 'array',
-            items: STRING,
-            description: 'Optional. Items this summary must leave out; replaces the brief\'s drop list. Left out, the saved list applies.',
-          },
-          skills: SKILLS_INPUT,
+          resume: { ...STRING, description: "Optional. What to continue with after compaction; becomes the brief's next step." },
           clear: CLEAR_INPUT,
         },
-        required: ['context', 'reason'],
+        required: ['reason'],
       },
       isDeferred: false,
     })
@@ -1618,7 +1612,7 @@ export const register: Register = (on, options) => {
         '`keep` and `drop` steer the summary: what it must carry, and what it must not mention. ' +
         '`next` and `skills` say how the work picks back up.\n\n' +
         'Send only the parts that change: a part you send replaces that whole part, one you leave out stays as saved, and "" or [] clears it.\n\n' +
-        'Call it when a long task starts, when a step finishes, as soon as the user decides something or corrects you, and once you are oriented after a compaction. ' +
+        'Call it when a long task starts, when a step finishes, as soon as the user decides something or corrects you, before every compact call, and once you are oriented after a compaction. ' +
         'get_compact_brief shows what is saved. In a subagent, it saves the subagent\'s own brief.',
       inputSchema: {
         type: 'object',
@@ -1626,20 +1620,21 @@ export const register: Register = (on, options) => {
           context: {
             ...STRING,
             description:
-              'Your standing context, as you would brief someone taking the work over: what the task is and which files hold its state, what was decided and why, constraints, open questions, dead ends not to retry. ' +
+              'Your standing context, as you would brief someone taking the work over, in labelled lines (Task, Decided, Constraints, Facts, Dead ends, Open, Later; leave out an empty one): what the task is and which files hold its state, what was decided and why, constraints, short exact values no file holds, dead ends not to retry, open questions. ' +
               'Comes back to you word for word after every compaction. What the summary should keep or leave out goes in `keep` and `drop`, not here.',
           },
           keep: {
             type: 'array',
             items: STRING,
             description:
-              'What the next summary must copy from this conversation, one item per entry: exact text that no file holds and the next step needs. Not what `context` already says. Name each item, where it came from and its form, rather than pasting it: "the 14 failing test ids from the first run, as printed".',
+              'What the next summary must copy from this conversation, one item per entry: exact text that no file holds and the next step needs, too long to write out in `context` (a list, a table, a config, a stack trace). Not what `context` already says. ' +
+              'Write each as "the <what>, from <where it appeared>, <form>" rather than pasting it: "the 14 failing test ids, from the first test run, exactly as printed". Five items at most; more belongs in a file.',
           },
           drop: {
             type: 'array',
             items: STRING,
             description:
-              'What the next summary must not mention at all, one item per entry, each named plainly: "the abandoned regex approach", "the build logs from before the fix". ' +
+              'What the next summary must not mention at all, one item per entry, each written as "the <what>, of <which part of the work>": "the details of the abandoned regex approach", "the build logs, of the runs before the fix". ' +
               'It leaves no trace: when one line of it still helps (a dead end not to retry), put that line in `context`. ' +
               "Don't repeat a superseded value anywhere in the brief, here included: give only the current one, in `context`.",
           },
@@ -1733,6 +1728,9 @@ export const register: Register = (on, options) => {
   // classifier, which reads the conversation and the call's reason, or the user's dialog.
   on('tool.check', { tool: COMPACT_TOOL }, async ($, e, next) => {
     if (e.agentId) return { decision: 'deny', reason: SUBAGENT_COMPACT }
+    // Before anyone is asked: a call that would be refused anyway opens no dialog.
+    const refusal = compactRefusal((e.input ?? {}) as Record<string, unknown>, await briefOf($))
+    if (refusal) return { decision: 'deny', reason: refusal }
     const engine = await next(e)
     if (engine.decision === 'deny' || (engine.decision === 'allow' && engine.rule)) return engine
     const held = await grantOf($)
@@ -1787,14 +1785,13 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: COMPACT_TOOL }, async ($, e) => {
-    const input = e as unknown as { context: string; reason: string; resume?: string; skills?: unknown; clear?: unknown }
-    // The call's context becomes the brief's, and its keep and drop lists replace the saved ones;
-    // lists it leaves out stay. The resume prompt is the next step too; without one, the next step
-    // saved before stands.
-    const patch = briefPatch(e as unknown as Record<string, unknown>)
-    delete patch.next
-    if (input.resume !== undefined) patch.next = input.resume
-    const brief = await saveBrief($, patch)
+    const input = e as unknown as { reason: string; resume?: string; clear?: unknown }
+    // The summary is written from the saved brief alone. The resume prompt becomes its next step;
+    // without one, the next step saved before stands.
+    const saved = await briefOf($)
+    const refusal = compactRefusal(e as unknown as Record<string, unknown>, saved)
+    if (refusal || !saved) return { result: refusal || COMPACT_NO_BRIEF }
+    const brief = input.resume === undefined ? saved : await saveBrief($, { next: input.resume })
     const clear = clearSpec(input.clear)
     const composed = composeInstructions(await readRules($), await skillsOf($), briefBody(brief, false))
     const instructions = clear ? [composed, clearInstruction(clear)].filter(Boolean).join('\n\n') : composed

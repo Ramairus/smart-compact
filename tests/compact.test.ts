@@ -16,6 +16,9 @@ import {
   briefSection,
   briefReadout,
   hasBrief,
+  compactRefusal,
+  COMPACT_NO_BRIEF,
+  COMPACT_BRIEF_ARGS,
   inLatestView,
   mergeBrief,
   checkNote,
@@ -120,7 +123,13 @@ test('dates the brief', () => {
   expect(briefSection(null, 6)).toBe('')
 })
 
-const COMPACT = { tool: 'mcp__smart-compact__compact', input: { context: 'x', reason: 'phase done' } }
+const COMPACT = { tool: 'mcp__smart-compact__compact', input: { reason: 'phase done' } }
+// compact's permission decision, with a brief saved first when there is none: without one the call is denied.
+async function checkCompact($: Engine) {
+  const saved = String((await $.tool.call({ tool: 'mcp__smart-compact__get_compact_brief' })).result)
+  if (saved.startsWith('No task brief') || saved.includes('Brief: (none)')) await $.tool.call({ tool: 'mcp__smart-compact__set_compact_brief', context: 'x' })
+  return $.tool.check(COMPACT)
+}
 const SKILL_GRANT = { skill: 'bundle-audit', text: 'Audit bundles.\ncompact-permission: granted' }
 const TURN = { answer: '', durationMs: 0, isAborted: false, turnId: 't', reason: 'answer' } as const
 
@@ -182,22 +191,22 @@ function engine(on: On, verdict?: string, stored: Record<string, unknown> = {}, 
 
 test('without a grant, compact goes to the mode decider', async ($, on) => {
   engine(on)
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
 })
 
 test('a skill grant the judge still holds allows compact', async ($, on) => {
   const forks = engine(on, 'VALID - same task')
   await $.skill.prompt(SKILL_GRANT)
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
   expect(forks.count).toBe(2)
 })
 
 test('a grant the judge finds stale is withdrawn', async ($, on) => {
   const forks = engine(on, '**STALE**: the user switched to a new task')
   await $.skill.prompt(SKILL_GRANT)
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
   expect(forks.count).toBe(1)
 })
 
@@ -206,7 +215,7 @@ test('a grant past its turn limit lapses without asking the judge', { options: {
   await $.skill.prompt(SKILL_GRANT)
   await $.turn.complete(TURN)
   await $.turn.complete(TURN)
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
   expect(forks.count).toBe(0)
 })
 
@@ -216,19 +225,19 @@ test('reloading the skill renews its grant', { options: { grantMaxTurns: 1 } }, 
   await $.turn.complete(TURN)
   await $.turn.complete(TURN)
   await $.skill.prompt(SKILL_GRANT)
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
 })
 
 test('a judge that cannot answer does not allow', async ($, on) => {
   engine(on)
   await $.skill.prompt(SKILL_GRANT)
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
 })
 
 test('trust mode skips the judge', { options: { grantCheck: 'trust' } }, async ($, on) => {
   const forks = engine(on)
   await $.skill.prompt(SKILL_GRANT)
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
   expect(forks.count).toBe(0)
 })
 
@@ -261,7 +270,7 @@ test('tool rows clip long inputs to their first line', () => {
   expect(clip('a'.repeat(60))).toBe(`${'a'.repeat(48)}…`)
   expect(shortInput('mcp__smart-compact__set_compact_brief', { context: 'Long brief.' })).toEqual({})
   expect(shortInput('mcp__smart-compact__request_grant', { scope: 'One.', label: 'bundles' })).toEqual({ label: 'bundles' })
-  expect(shortInput('mcp__smart-compact__compact', { context: 'x', reason: 'Phase done.\nMore.' })).toEqual({
+  expect(shortInput('mcp__smart-compact__compact', { reason: 'Phase done.\nMore.' })).toEqual({
     reason: 'Phase done.…',
   })
 })
@@ -366,18 +375,18 @@ test('the request line asks once, and Always grants on every later load', { opti
   expect(offered).toEqual([['Allow', 'Always for bundle-audit', 'Not now', 'Never for bundle-audit']])
   expect(loaded.text).not.toContain('REQUEST_GRANT')
   expect(loaded.text).toContain('A compact grant covers')
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
   await $.tool.call(RELEASE)
   await $.skill.prompt(ASKING_SKILL)
   expect(offered.length).toBe(1)
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
 })
 
 test('allowing once asks again on the next load', { options: { grantCheck: 'trust' } }, async ($, on) => {
   engine(on)
   const offered = answerAsk(on, 'Allow')
   await $.skill.prompt(ASKING_SKILL)
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
   await $.tool.call(RELEASE)
   await $.skill.prompt(ASKING_SKILL)
   expect(offered.length).toBe(2)
@@ -388,7 +397,7 @@ test('declining leaves no grant', async ($, on) => {
   answerAsk(on, 'Not now')
   const loaded = await $.skill.prompt(ASKING_SKILL)
   expect(loaded.text).toBe('Audit bundles.\nThen report.')
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
 })
 
 test('a session grant is kept, without asking, when a skill requests one', async ($, on) => {
@@ -423,7 +432,7 @@ test('a saved Always for this project grants without asking', { options: { grant
   const offered = answerAsk(on, 'Not now')
   await $.skill.prompt(ASKING_SKILL)
   expect(offered.length).toBe(0)
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
 })
 
 test('removing an Always in the pane ends it and its grant', { options: { grantCheck: 'trust' } }, async ($, on) => {
@@ -436,7 +445,7 @@ test('removing an Always in the pane ends it and its grant', { options: { grantC
     await ui.press({ key: 'forget:bundle-audit' })
     expect(await ui.find({ type: 'Text', text: /No saved skill choices/ })).toBeDefined()
     await ui.unmount()
-    expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+    expect((await checkCompact($)).decision).toBe('ask')
   }
   expect(offered.length).toBe(2)
 })
@@ -446,10 +455,10 @@ test('Never refuses on every later load without asking', async ($, on) => {
   const offered = answerAsk(on, 'Never for bundle-audit')
   const loaded = await $.skill.prompt(ASKING_SKILL)
   expect(loaded.text).not.toContain('REQUEST_GRANT')
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
   await $.skill.prompt(ASKING_SKILL)
   expect(offered.length).toBe(1)
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
 })
 
 test('removing a Never in the pane asks again on the next load', async ($, on) => {
@@ -511,7 +520,7 @@ test('request_grant passes on a loaded skill\'s request, and a saved Always gran
   await $.tool.call({ tool: 'Skill', skill: 'bundle-workflow' })
   expect((await $.tool.call({ ...SKILL_REQUEST, ask: false })).result).toContain('Compact grant active for bundle-workflow')
   expect(asked.count).toBe(0)
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
 })
 
 test('a skill typed as a slash command counts as loaded', { options: { grantCheck: 'trust' } }, async ($, on) => {
@@ -555,7 +564,7 @@ test('a subagent inherits the grant of the agent that spawned it, without a dial
   expect((await $.tool.call({ ...SKILL_REQUEST, agentId: 'sub1' })).result).toContain('already active')
   expect(asked.count).toBe(1)
   await $.tool.call({ ...RELEASE, agentId: 'sub1' })
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
 })
 
 test('a subagent with nothing to inherit is refused without a dialog', async ($, on) => {
@@ -660,12 +669,13 @@ test('set_compact_brief sets each part on its own, and autocompact gets them all
   expect(seen).toContain('Next step: module B')
 })
 
-test("compact's keep and drop lists replace the saved ones, and the saved ones apply when left out", async ($, on) => {
+test('compact summarizes from the saved brief, as last updated', async ($, on) => {
   engine(on)
   let seen = ''
   on('session.compact', (_$, e) => ((seen = e.instructions ?? ''), { skip: 'test' }))
   await $.tool.call({ tool: SET_BRIEF, context: 'Step 1.', keep: ['the schema'] })
-  await $.tool.call({ tool: COMPACT.tool, context: 'Step 1 done.', reason: 'done', drop: ['the build log'] })
+  await $.tool.call({ tool: SET_BRIEF, context: 'Step 1 done.', drop: ['the build log'] })
+  await $.tool.call({ tool: COMPACT.tool, reason: 'done' })
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
   expect(seen).toContain('Step 1 done.')
   expect(seen).toContain('- the schema')
@@ -853,7 +863,7 @@ test("a skill loaded in a subagent grants that subagent alone, without a dialog"
   const asked = skillTool($, on, ASKING_SKILL)
   await $.tool.call({ tool: 'Skill', skill: 'bundle-audit', agentId: 'sub1' })
   expect(asked.count).toBe(0)
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
   expect((await $.tool.call({ ...REQUEST, agentId: 'sub1' })).result).toContain('already active')
 })
 
@@ -956,15 +966,31 @@ test('the brief keeps its next step for autocompact', async ($, on) => {
   expect(seen).toContain('Watching CI.\nNext step: check CI on #42')
 })
 
+test('compact refuses without a saved brief, and refuses brief parts of its own', async ($, on) => {
+  engine(on)
+  expect(compactRefusal({ reason: 'done' }, null)).toBe(COMPACT_NO_BRIEF)
+  expect(compactRefusal({ reason: 'done' }, { context: ' ', turn: 0, keep: ['the ids'] })).toBe(COMPACT_NO_BRIEF)
+  expect(compactRefusal({ reason: 'done', keep: [] }, { context: 'Step 1.', turn: 0 })).toBe(COMPACT_BRIEF_ARGS)
+  expect(compactRefusal({ reason: 'done', resume: 'step 2', clear: true }, { context: 'Step 1.', turn: 0 })).toBe('')
+  let ran = 0
+  on('session.compact', () => (ran++, { skip: 'test' }))
+  expect(await $.tool.check(COMPACT)).toEqual({ decision: 'deny', reason: COMPACT_NO_BRIEF })
+  expect(String((await $.tool.call({ tool: COMPACT.tool, reason: 'done' })).result)).toBe(COMPACT_NO_BRIEF)
+  await $.tool.call({ tool: SET_BRIEF, context: 'Step 1.' })
+  expect(String((await $.tool.call({ tool: COMPACT.tool, reason: 'done', context: 'Step 1 done.' })).result)).toBe(COMPACT_BRIEF_ARGS)
+  await $.turn.complete(TURN)
+  expect(ran).toBe(0)
+})
+
 test("compact's resume becomes the next step, and without one the saved step stands", async ($, on) => {
   engine(on)
   let seen = ''
   on('session.compact', (_$, e) => ((seen = e.instructions ?? ''), { skip: 'test' }))
   await $.tool.call({ tool: SET_BRIEF, context: 'Step 1.', next: 'step 2' })
-  await $.tool.call({ tool: COMPACT.tool, context: 'Step 1 done.', reason: 'done' })
+  await $.tool.call({ tool: COMPACT.tool, reason: 'done' })
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
   expect(seen).toContain('Next step: step 2')
-  await $.tool.call({ tool: COMPACT.tool, context: 'Step 2 done.', reason: 'done', resume: 'step 3' })
+  await $.tool.call({ tool: COMPACT.tool, reason: 'done', resume: 'step 3' })
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
   expect(seen).toContain('Next step: step 3')
 })
@@ -993,11 +1019,11 @@ test('a resume brings back the grant and brief, and /clear starts without them',
   await $.skill.prompt(SKILL_GRANT)
   await $.tool.call({ tool: SET_BRIEF, context: 'Bundle 3 of 7.' })
   await switchSession($, session, 'B', 'clear')
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
   expect(seen).not.toContain('Bundle 3 of 7.')
   await switchSession($, session, 'A', 'resume')
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
   expect(seen).toContain('Bundle 3 of 7.')
   expect(seen).toContain('Skills loaded this session (keep their active rules): bundle-audit')
@@ -1035,9 +1061,9 @@ test('a process started with --resume finds the saved grant', { options: { grant
   const grant = { scope: 'audit', source: 'user', turn: 2 }
   engine(on, undefined, { 'session:A': { at: 1, turns: 5, grant, skills: [], invoked: [], shown: {} } })
   sessions(on)
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
   await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } })
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
 })
 
 test('the first prompt binds the session when the classic event never came', { options: { grantCheck: 'trust' } }, async ($, on) => {
@@ -1046,7 +1072,7 @@ test('the first prompt binds the session when the classic event never came', { o
   on('session.id', () => ({ value: 'A' }))
   on('prompt.submit', (_$, e) => ({ text: e.text }))
   await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } })
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
 })
 
 test('a released grant stays released after a resume', { options: { grantCheck: 'trust' } }, async ($, on) => {
@@ -1057,7 +1083,7 @@ test('a released grant stays released after a resume', { options: { grantCheck: 
   await $.tool.call({ tool: 'mcp__smart-compact__release_grant' })
   await switchSession($, session, 'B', 'clear')
   await switchSession($, session, 'A', 'resume')
-  expect((await $.tool.check(COMPACT)).decision).toBe('ask')
+  expect((await checkCompact($)).decision).toBe('ask')
 })
 
 test('saved sessions past the limit are forgotten oldest first', () => {
@@ -1101,8 +1127,9 @@ test('where the window cannot be lowered, a headless session compacts through /c
   })
   await $.skill.prompt(SKILL_GRANT)
   await $.prompt.submit({ text: 'run the audit', origin: { kind: 'sdk' } })
-  expect((await $.tool.check(COMPACT)).decision).toBe('allow')
+  expect((await checkCompact($)).decision).toBe('allow')
   // The instructions go into the conversation beside the call, not into the shown command.
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, resume: 'bundle 4' })
   expect(call.context?.join('')).toContain('Keep the module map.')
   await $.turn.complete(TURN)
@@ -1125,6 +1152,7 @@ test('a session not yet known to be headless keeps the /compact row short', { op
   on('command.run', (_$, e) => (ran.push({ command: e.command, args: e.args }), {}))
   await $.skill.prompt(SKILL_GRANT)
   await $.prompt.submit({ text: 'run the audit', origin: { kind: 'unclassified' } })
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, resume: 'bundle 4' })
   expect(call.context?.join('')).toContain('Keep the module map.')
   await $.prompt.submit({ text: 'later', origin: { kind: 'sdk' } })
@@ -1143,12 +1171,14 @@ test('once $.session.compact has worked, the instructions are not written beside
   seen.length = 0
   await $.skill.prompt(SKILL_GRANT)
   await $.prompt.submit({ text: 'run the audit', origin: { kind: 'composer' } })
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   const first = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   expect(first.context?.join('') ?? '').toContain('[smart-compact] Instructions for this compaction')
   await $.turn.complete(TURN)
   await forks.clock.advance(1000)
   expect(seen).toHaveLength(1)
   await $.prompt.submit({ text: 'next', origin: { kind: 'composer' } })
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   const second = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   expect(second.context?.join('') ?? '').not.toContain('[smart-compact] Instructions for this compaction')
 })
@@ -1321,7 +1351,8 @@ test("where the hook runs, the in-turn autocompact carries the compact call's in
   on('session.compact', (_$, e) => (seen.push(e.instructions ?? ''), { messages: MESSAGES }))
   await hookRuns($)
   await $.skill.prompt(SKILL_GRANT)
-  await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, context: 'Bundle 3 of 7 done.' })
+  await $.tool.call({ tool: SET_BRIEF, context: 'Bundle 3 of 7 done.' })
+  await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
   expect(seen.at(-1)).toContain('Bundle 3 of 7 done.')
   expect(env.value).toBeUndefined()
@@ -1443,6 +1474,7 @@ test("compact with clear stubs the outputs the summarizer reads, and tells it to
   await hookRuns($)
   seen.length = 0
   await $.skill.prompt(SKILL_GRANT)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, clear: { keep_recent: 2 } })
   await $.session.compact({ trigger: 'auto', messages: TOOL_MSGS })
   expect(seen.length).toBe(1)
@@ -1535,6 +1567,7 @@ test('after an in-turn compaction, context_fill leaves out the outputs the summa
   steps(on)
   await $.skill.prompt(SKILL_GRANT)
   await step($, 0, 40)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, resume: 'bundle 4' })
   await step($, 1, 42)
   // The engine shows the messages from before the compaction until the turn is over.
@@ -1568,6 +1601,7 @@ test("a lowered window that brought no compaction by the turn's end goes down ag
   await hookRuns($)
   seen.length = 0
   await $.skill.prompt(SKILL_GRANT)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   expect(call.result).toContain('the plugin starts the next one at once and the compaction runs as it starts.')
   expect(env.value).toBe('332000')
@@ -1602,6 +1636,7 @@ test('a compaction carried to the next turn with a resume line submits the short
   on('session.compact', () => ({ messages: MESSAGES }))
   await hookRuns($)
   await $.skill.prompt(SKILL_GRANT)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, resume: 'bundle 4' })
   expect(call.result).toContain('the work resumes automatically')
   await $.turn.complete(TURN)
@@ -1622,7 +1657,8 @@ test('a summary computed ahead while the window stands lowered gets the call\'s 
   await hookRuns($)
   seen.length = 0
   await $.skill.prompt(SKILL_GRANT)
-  await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input, context: 'Bundle 6 done.' })
+  await $.tool.call({ tool: SET_BRIEF, context: 'Bundle 6 done.' })
+  await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await $.turn.complete(TURN)
   await $.session.compact({ trigger: 'precompute', messages: MESSAGES })
   expect(seen.at(-1)).toContain('Bundle 6 done.')
@@ -1638,6 +1674,7 @@ test('a carried compaction that does not come at the next turn runs once that tu
   seen.length = 0
   await $.skill.prompt(SKILL_GRANT)
   await step($, 0, 40)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await $.turn.complete(TURN)
   await forks.clock.advance(1000)
@@ -1662,6 +1699,7 @@ test("where the threshold cannot go under the fill, compact queues for the turn'
   on('session.compact', () => ({ messages: MESSAGES }))
   await hookRuns($)
   await $.skill.prompt(SKILL_GRANT)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   const call = await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   expect(call.result).toContain('Compaction queued for the end of this turn')
   expect(env.set).toEqual(['92000', undefined])
@@ -1687,6 +1725,7 @@ test('a request with fewer messages shows the compaction where nothing else did'
   steps(on)
   await $.skill.prompt(SKILL_GRANT)
   await step($, 0, 40)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await step($, 1, 42)
   expect(env.value).toBe('332000')
@@ -1701,6 +1740,7 @@ test('the turn.step backstop alone puts a lowered window back', { options: { gra
   steps(on)
   await $.skill.prompt(SKILL_GRANT)
   await step($, 0, 40)
+  await $.tool.call({ tool: SET_BRIEF, context: 'x' })
   await $.tool.call({ tool: COMPACT.tool, ...COMPACT.input })
   await step($, 1, 42)
   await step($, 2, 44)
