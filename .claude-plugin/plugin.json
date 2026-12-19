@@ -1,6 +1,6 @@
 {
   "name": "smart-compact",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "description": "Lets Claude compact its own context with your approval, and adds its keep rules to every compaction.",
   "author": {
     "name": "Ramairus"
@@ -50,13 +50,12 @@
     "managed": {
       "type": "string",
       "title": "Organization-managed Claude Code",
-      "description": "auto: where managed settings show an organization's Claude Code, the plugin sets this to yes itself. yes: the plugin leaves out the compaction and skill-load hooks the organization's security plugin passes over, so Claude Code stops printing that they were skipped, and uses its workarounds from the start. no: keep those hooks and never set this.",
+      "description": "on: the plugin leaves out the compaction and skill-load hooks an organization's security plugin passes over, so Claude Code stops printing that they were skipped, and works around them. off: those hooks do the work, with no workarounds. The plugin turns this on once, the first time it finds managed settings; turn it off if your organization enables the plugin itself, and it stays off.",
       "options": [
-        "auto",
-        "yes",
-        "no"
+        "off",
+        "on"
       ],
-      "default": "auto"
+      "default": "off"
     }
   }
 }

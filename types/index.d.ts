@@ -162,7 +162,6 @@ declare module 'claude-code' {
       interactive: boolean
       ownCompact: boolean
       windowOffer: 'idle' | 'due' | 'done'
-      hooked: boolean
       heads: Record<string, string>
       fills: Fills
       noted: string

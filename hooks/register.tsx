@@ -42,13 +42,6 @@ const ownCompact = atom({ plugin: 'smart-compact', key: 'ownCompact' } as const,
 // The autocompact window offer this session: 'due' after an autocompact, until the turn ends
 // and it is asked; 'done' once asked (or put off), so it asks at most once a session.
 const windowOffer = atom({ plugin: 'smart-compact', key: 'windowOffer' } as const, 'idle' as 'idle' | 'due' | 'done')
-// Whether the plugin's session.compact hook runs. Where an organization manages Claude Code
-// (Team and Enterprise machines with managed settings), its built-in security plugin sits
-// outermost and sends session.compact and the classic hooks on past every plugin the person
-// installed. The plugin then shapes compactions through what still reaches it: /compact's
-// arguments, its instructions written into the conversation before a compaction is due, and a
-// note after one. Set once the hook sees a compaction the plugin did not start. The process's.
-const hooked = atom({ plugin: 'smart-compact', key: 'hooked' } as const, false)
 // By loop: a fingerprint of the conversation's opening message, which every compaction replaces.
 const heads = atom({ plugin: 'smart-compact', key: 'heads' } as const, {} as Record<string, string>)
 // The main conversation's context fill at the last reading, and the fill from which a compaction
@@ -99,6 +92,13 @@ const clearing = atom({ plugin: 'smart-compact', key: 'clearing' } as const, nul
 const editNote = atom({ plugin: 'smart-compact', key: 'editNote' } as const, '')
 // The model the check runs on (the briefCheck option), or 'off'.
 let checkModel = 'haiku'
+// The `managed` option, set by register(). Where an organization manages Claude Code (Team and
+// Enterprise machines with managed settings), its built-in security plugin sits outermost and
+// sends session.compact and skill.prompt on past every plugin the person installed. On: the
+// plugin leaves those two hooks out and shapes compactions through what still reaches it:
+// /compact's arguments, its instructions written into the conversation before a compaction is
+// due, and a note after one. Off: the hooks do the work, and none of that runs.
+let managed = false
 
 const SKILL_PERMISSION = /^\s*compact-permission:\s*granted\s*$/im
 const GRANT_REQUEST = /^[ \t]*SMART-COMPACT:REQUEST_GRANT[ \t]*:?[ \t]*(.*?)[ \t]*$/i
@@ -1335,7 +1335,6 @@ async function clearCompaction(
   next: (e: SessionCompactInput) => Promise<SessionCompactResult>,
   job: PendingCompact,
 ): Promise<SessionCompactResult> {
-  await update($, hooked, () => true)
   // Handed no transcript, the compaction is the fallback the instructions already carry: a summary
   // told to leave those outputs out.
   if (!Array.isArray(e.messages)) return next({ ...e, instructions: job.instructions })
@@ -1389,7 +1388,7 @@ async function compactedSince($: EngineInterface, agentId?: string): Promise<boo
 // the plugin's instructions, whenever this stretch of the conversation has no copy of them yet:
 // beside a prompt or a tool result, or at a turn's end in a row that goes with the next prompt.
 async function watchMain($: EngineInterface, at: 'prompt' | 'tool' | 'end'): Promise<string[]> {
-  if (await read($, hooked)) return []
+  if (!managed) return []
   const fill = (await $.session.usage()).context.tokens
   const before = await read($, fills)
   // `peak`: the highest fill since the opening message was last compared. A compaction leaves
@@ -1435,7 +1434,7 @@ async function watchMain($: EngineInterface, at: 'prompt' | 'tool' | 'end'): Pro
 // (its brief is there already, as its set_compact_brief calls); every CHECK_EVERY calls after,
 // it compares the opening message, and after a compaction gives the brief back and the rules again.
 async function watchSub($: EngineInterface, agentId: string): Promise<string[]> {
-  if (await read($, hooked)) return []
+  if (!managed) return []
   const count = (await read($, checks))[agentId]
   const n = (count ?? 0) + 1
   const check = count === undefined || n >= CHECK_EVERY
@@ -1477,7 +1476,7 @@ function runPending($: EngineInterface, job: PendingCompact, attempt = 0) {
   $.clock.after(attempt === 0 ? 250 : 2000, async () => {
     try {
       // The opening message before, so the watch can tell this compaction when it shows.
-      if (!(await read($, hooked)) && (await read($, heads))[MAIN] === undefined) await compactedSince($)
+      if (managed && (await read($, heads))[MAIN] === undefined) await compactedSince($)
       // The hook reads the job, and takes it once it cleared the outputs without a summary.
       if (job.clear) await update($, clearing, () => job)
       let cleared = false
@@ -1497,7 +1496,7 @@ function runPending($: EngineInterface, job: PendingCompact, attempt = 0) {
 
 Resume with: ${job.resume}` : note)
       // The plugin's own, so the watch does not note it again when it shows.
-      if (!(await read($, hooked))) await update($, expected, () => 'own')
+      if (managed) await update($, expected, () => 'own')
       if (job.resume) await $.prompt.submit({ text: RESUME_PROMPT })
     } catch (error) {
       const step = afterFailure(error, attempt)
@@ -1759,15 +1758,16 @@ export function windowWarning(window: number, threshold: number, limit: number, 
 
 // Where an organization manages Claude Code (managed settings), its security plugin passes the
 // plugin's session.compact and skill.prompt hooks over, and Claude Code says so at every compaction
-// and skill load. The plugin cannot leave those hooks out within a load: they are fixed then, a
-// plugin writes no settings, and the hook that could answer its own option (settings.read) is
-// passed over too. So with `managed` left at 'auto', it sets the option to 'yes' itself, through
-// Claude Code's own `claude plugin configure`; the change reloads it without those hooks. 'no'
-// keeps them. Either way the session gets one notice.
+// and skill load. The plugin cannot tell from inside whether its hooks run, nor leave them out
+// within a load, so the `managed` option decides, and the user owns it. The plugin turns it on
+// once, the first time it finds managed settings (through Claude Code's own `claude plugin
+// configure`; the change reloads it without those hooks), and says so. That it did is kept in
+// $.store, so an option the user turned back off stays off.
 export const ORG_NOTICE =
-  "smart-compact: this Claude Code is managed by an organization, whose security plugin passes some of the plugin's " +
-  'hooks over. The plugin works around them, so a few features may be a teeny bit less reliable here.'
-const ORG_NOTICED = 'orgNoticedFor'
+  'smart-compact: managed settings found, so the plugin turned its Organization-managed option on: it leaves out the ' +
+  "hooks an organization's security plugin passes over and works around them. If your organization enables " +
+  "this plugin itself, turn the option off in the plugin's settings. It stays off."
+const ORG_SET = 'managedSetOnce'
 const ORG_TRIED = 'managedTriedFor'
 
 // The installed plugin whose directory is `root`, by its full id; undefined for a copy loaded from
@@ -1789,24 +1789,11 @@ async function hasPolicy($: EngineInterface): Promise<boolean> {
   return Boolean(policy && typeof policy === 'object' && Object.keys(policy).length)
 }
 
-// Whether a compaction the plugin did not start is expected to pass its hook over: told so, or
-// managed settings found (the option is not set yet in that first session, nor for a copy loaded
-// from a folder), until the hook is seen to run. 'no' is the user saying that it runs.
-async function passedOver($: EngineInterface, managed: string): Promise<boolean> {
-  if (managed === 'yes') return true
-  if (managed === 'no' || (await read($, hooked))) return false
-  return hasPolicy($).catch(() => false)
-}
-
-async function orgSetup($: EngineInterface, managed: string) {
-  if (managed !== 'yes' && !(await hasPolicy($))) return
-  const id = await $.session.id()
-  if ((await $.store.get(ORG_NOTICED)) !== id) {
-    await $.store.set(ORG_NOTICED, id)
-    $.ui.toast(ORG_NOTICE)
-  }
+async function orgSetup($: EngineInterface) {
+  if (managed || (await $.store.get(ORG_SET)) === true || !(await hasPolicy($))) return
   // One try a session: a failure is tried again in the next one.
-  if (managed !== 'auto' || (await $.store.get(ORG_TRIED)) === id) return
+  const id = await $.session.id()
+  if ((await $.store.get(ORG_TRIED)) === id) return
   await $.store.set(ORG_TRIED, id)
   // `configure` takes the full id (name@marketplace), which only the installed list gives, by path.
   const listed = await $.process
@@ -1818,14 +1805,14 @@ async function orgSetup($: EngineInterface, managed: string) {
     return
   }
   const ran = await $.process
-    .run(['claude', 'plugin', 'configure', own, '--values-stdin'], { stdin: JSON.stringify({ managed: 'yes' }) })
+    .run(['claude', 'plugin', 'configure', own, '--values-stdin'], { stdin: JSON.stringify({ managed: 'on' }) })
     .catch(error => ({ exitCode: -1, stdout: '', stderr: String(error) }))
-  $.ui.log(
-    ran.exitCode === 0
-      ? `${PLUGIN}: managed settings found; the Organization-managed option is set, and the plugin reloads without the hooks they pass over`
-      : `${PLUGIN}: setting the Organization-managed option failed (${ran.stderr.trim().slice(0, 200) || `exit ${ran.exitCode}`}); tried again next session`,
-    { to: 'debug' },
-  )
+  if (ran.exitCode !== 0) {
+    $.ui.log(`${PLUGIN}: turning the Organization-managed option on failed (${ran.stderr.trim().slice(0, 200) || `exit ${ran.exitCode}`}); tried again next session`, { to: 'debug' })
+    return
+  }
+  await $.store.set(ORG_SET, true)
+  $.ui.toast(ORG_NOTICE)
 }
 
 async function watchWindow($: EngineInterface, at: 'start' | 'change') {
@@ -1908,7 +1895,7 @@ const afterCarried = (job: PendingCompact) =>
 async function shownInTurn($: EngineInterface) {
   const held = await disarm($)
   if (!held) return
-  if (!(await read($, hooked))) await update($, expected, () => 'own')
+  if (managed) await update($, expected, () => 'own')
   await update($, owedNote, () => held.job)
   await markFolded($)
   $.ui.toast('Compacted inside the turn')
@@ -1935,7 +1922,7 @@ async function carryOver($: EngineInterface, job: PendingCompact) {
   if (!carried) return runPending($, job)
   // Where the hook is passed over, the note after the compaction waits for a tool call: what to do
   // goes in now, beside the prompt, which stays short. Where it runs, the note after it says so.
-  if (!(await read($, hooked))) await appendNote($, `[smart-compact] After the compaction: ${afterCarried(job)}`)
+  if (managed) await appendNote($, `[smart-compact] After the compaction: ${afterCarried(job)}`)
   $.clock.after(250, () =>
     $.prompt.submit({ text: RESUME_PROMPT }).catch(error => $.ui.log(`${PLUGIN}: resume prompt failed: ${String(error)}`)),
   )
@@ -1987,13 +1974,12 @@ export const register: Register = (on, options) => {
   const reloadPatience = Math.max(0, Number(options.reloadPatience ?? RELOAD_PATIENCE) || 0)
   // An organization-managed Claude Code passes the plugin's session.compact and skill.prompt hooks
   // over at every compaction and skill load, and Claude Code says so each time. Told so, the plugin
-  // leaves them out and works around them from the start, as it does there anyway.
-  const managedOption = String(options.managed ?? 'auto')
-  const managed = managedOption === 'yes'
+  // leaves them out and works around them; otherwise the hooks do the work and nothing else runs.
+  managed = String(options.managed ?? 'off') === 'on'
   checkModel = String(options.briefCheck ?? 'haiku').trim() || 'off'
 
   on('session.start', async ($, e, next) => {
-    await orgSetup($, managedOption).catch(error => $.ui.log(`${PLUGIN}: checking for managed settings failed: ${String(error)}`, { to: 'debug' }))
+    await orgSetup($).catch(error => $.ui.log(`${PLUGIN}: checking for managed settings failed: ${String(error)}`, { to: 'debug' }))
     await watchWindow($, 'start').catch(error => $.ui.log(`${PLUGIN}: checking the window failed: ${String(error)}`, { to: 'debug' }))
     await $.tool.register({
       name: 'compact',
@@ -2194,16 +2180,14 @@ export const register: Register = (on, options) => {
     return { decision: 'ask', reason: `The compact grant for "${held.scope}" no longer applies: ${verdict.why}` }
   }).catch(() => ({ decision: 'ask' as const, reason: 'The compact grant check failed.' }))
 
-  // Clearing summarizes nothing where the hook runs, and what it clears can be run again. Until the
-  // hook is known to run, the compaction it brings may summarize instead: it is decided as compact's.
-  on('tool.check', { tool: CLEAR_TOOL }, async ($, e, next) => {
+  // Clearing summarizes nothing where the hook runs, and what it clears can be run again. Where the
+  // hook is left out the call clears nothing: it says to use compact.
+  on('tool.check', { tool: CLEAR_TOOL }, async ($, e) => {
     if (e.agentId) return { decision: 'deny', reason: SUBAGENT_COMPACT }
-    if (await read($, hooked)) return { decision: 'allow', reason: 'Clearing tool outputs summarizes nothing.' }
-    if (await passedOver($, managedOption)) return { decision: 'allow', reason: 'Nothing is cleared here: the call says to use compact.' }
-    const engine = await next(e)
-    if (engine.decision === 'deny' || (engine.decision === 'allow' && engine.rule)) return engine
-    return (await grantOf($)) ? { decision: 'allow', reason: 'A compact grant is active.' } : { decision: 'ask', reason: 'No compact grant is active.' }
-  }).catch(() => ({ decision: 'ask' as const, reason: 'The compact grant check failed.' }))
+    return managed
+      ? { decision: 'allow', reason: 'Nothing is cleared here: the call says to use compact.' }
+      : { decision: 'allow', reason: 'Clearing tool outputs summarizes nothing.' }
+  })
 
   // The other tools change nothing the user has not been asked about, or ask themselves.
   for (const name of ['set_compact_brief', 'get_compact_brief', 'context_fill', 'request_grant', 'release_grant'])
@@ -2215,7 +2199,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: CLEAR_TOOL }, async ($, e) => {
     if (e.agentId) return { result: SUBAGENT_COMPACT }
-    if (await passedOver($, managedOption))
+    if (managed)
       return {
         result:
           "Nothing cleared: an organization's setup passes the plugin's compaction hook over here, so outputs cannot be cleared without a summary. " +
@@ -2263,7 +2247,7 @@ export const register: Register = (on, options) => {
     // the session is known not to be headless, since the desktop app may show it only at turn end.
     const written = !(await read($, interactive))
     const job: PendingCompact = { instructions, resume: input.resume, ...(written ? { written } : {}), ...(clear ? { clear } : {}) }
-    if (!(await read($, hooked))) {
+    if (managed) {
       // Where the hook is passed over, the in-turn autocompact gets no instructions, and it keeps the
       // exchange that brings it out of the summary. So the instructions ride this result, and the
       // window goes down at the next step: the compaction comes a request later, this call summarized.
@@ -2320,7 +2304,7 @@ ${instructions}`] } : {}),
     // Where the hook is passed over, the new brief goes into the conversation with this very
     // result: autocompact keeps only the exchange that brings it out of the summary, and this one
     // is behind whatever comes next.
-    const note = (await read($, hooked)) ? undefined : await freshNote($)
+    const note = !managed ? undefined : await freshNote($)
     if (!note) return { result }
     await countStep($, result.length + note.length + instructions.length, true).catch(error =>
       $.ui.log(`${PLUGIN}: counting the step failed: ${String(error)}`, { to: 'debug' }),
@@ -2410,7 +2394,7 @@ ${instructions}`] } : {}),
   // passes over this plugin, the arguments carry its instructions, the user's text last, and
   // the note follows the compaction.
   on('command.run', { command: 'compact' }, async ($, e, next) => {
-    if (await read($, hooked)) return next(e)
+    if (!managed) return next(e)
     const instructions = await standingInstructions($, undefined, e.args)
     // The opening message before, so the compaction shows when the next prompt arrives.
     if ((await read($, heads))[MAIN] === undefined) await compactedSince($)
@@ -2473,7 +2457,7 @@ ${instructions}`] } : {}),
     context.unshift(...turnNotes)
     if (warning) context.push(warning)
     // A fresh copy of the instructions in this step puts the next autocompact off (countStep).
-    if (e.agentId === undefined && !(await read($, hooked)))
+    if (e.agentId === undefined && managed)
       await countStep($, resultChars(out) + context.join('').length, context.some(c => c.includes(STANDING_HEAD))).catch(error =>
         $.ui.log(`${PLUGIN}: counting the step failed: ${String(error)}`, { to: 'debug' }),
       )
@@ -2524,10 +2508,7 @@ ${instructions}`] } : {}),
       .catch(error => $.ui.log(`${PLUGIN}: binding the session failed: ${String(error)}`, { to: 'debug' }))
     // An SDK turn marks the session headless, so a compaction goes straight to /compact.
     if (e.origin.kind === 'sdk') await update($, headless, () => true)
-    const watched = await (async () => {
-      if (await read($, hooked)) return []
-      return watchMain($, 'prompt')
-    })().catch(error => {
+    const watched = await watchMain($, 'prompt').catch(error => {
       $.ui.log(`${PLUGIN}: watching for compactions failed: ${String(error)}`, { to: 'debug' })
       return [] as string[]
     })
@@ -2546,7 +2527,7 @@ ${instructions}`] } : {}),
     // turn's end): the turn's first request is put off, as for a tool step.
     const owed = await read($, deferNext)
     if (owed) await update($, deferNext, () => false)
-    if (!(await read($, hooked)) && (owed || watched.some(w => w.includes(STANDING_HEAD))))
+    if (managed && (owed || watched.some(w => w.includes(STANDING_HEAD))))
       await deferTurnStart($, e.text.length + watched.join('').length).catch(error =>
         $.ui.log(`${PLUGIN}: putting a compaction off failed: ${String(error)}`, { to: 'debug' }),
       )
@@ -2751,7 +2732,7 @@ ${instructions}`] } : {}),
     }
     const job = await read($, pending)
     // A queued compaction of the plugin's own follows up itself.
-    if (!job && !(await read($, hooked))) {
+    if (!job && managed) {
       try {
         const notes = await watchMain($, 'end')
         if (notes.length) await appendNote($, notes.join('\n\n'))
@@ -2812,13 +2793,11 @@ ${instructions}`] } : {}),
   // autocompact gets the rules with that subagent's brief and skills.
   if (!managed) on('session.compact', async ($, e, next) => {
     // The plugin's own compactions already carry composed instructions, and runPending follows up.
-    // Nor do they show whether the hook reaches the others, which the security plugin may pass by.
     if (e.trigger === 'plugin' && !e.agentId) {
       const job = await read($, clearing)
       if (job?.clear) return clearCompaction($, e, next, job)
     }
     if (e.trigger === 'plugin' || (await read($, ownCompact))) return next(e)
-    await update($, hooked, () => true)
     // The autocompact a compact call's lowered window brought: its instructions, its note.
     // The window goes back first, so the boundary row finds nothing armed.
     const held = e.trigger === 'auto' && !e.agentId ? await disarm($) : null

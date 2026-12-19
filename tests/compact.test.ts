@@ -141,6 +141,7 @@ function engine(on: On, verdict?: string, stored: Record<string, unknown> = {}, 
     count: 0,
     appended: [] as (string | undefined)[],
     toasts: [] as string[],
+    logs: [] as string[],
     notes: [] as string[],
     clock: mock.clock(on),
     usage: { context: {} } as Record<string, unknown>,
@@ -163,7 +164,7 @@ function engine(on: On, verdict?: string, stored: Record<string, unknown> = {}, 
   on('env.get', () => ({ value: undefined }))
   on('fs.read', () => (forks.rules ? { value: forks.rules } : { deny: 'no rules file in tests' }))
   on('ui.toast', (_$, e) => (forks.toasts.push(e.text), { value: undefined }))
-  on('ui.log', () => ({ value: undefined }))
+  on('ui.log', (_$, e) => (forks.logs.push(e.text), { value: undefined }))
   on('session.usage', () => ({ value: forks.usage as never }))
   on('session.messages', (_$, e) => {
     const plain = !(e as { as?: string }).as && !(e as { agentId?: string }).agentId
@@ -1233,7 +1234,7 @@ function prompts(on: On) {
   return beside
 }
 
-test('a typed /compact carries the instructions where the hook is passed over, and the note follows', async ($, on) => {
+test('a typed /compact carries the instructions where the hook is passed over, and the note follows', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   const ran: string[] = []
@@ -1255,7 +1256,7 @@ test('a typed /compact carries the instructions where the hook is passed over, a
   expect(forks.toasts).toEqual([])
 })
 
-test('where the hook is passed over, every new brief brings the instructions with its own result', async ($, on) => {
+test('where the hook is passed over, every new brief brings the instructions with its own result', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   const user = { origin: { kind: 'user' } as PromptOrigin }
@@ -1278,7 +1279,7 @@ test('where the hook is passed over, every new brief brings the instructions wit
   expect(beside.at(-1)).toEqual([])
 })
 
-test('without a brief, the rules go in once, at the first prompt or tool result', async ($, on) => {
+test('without a brief, the rules go in once, at the first prompt or tool result', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   forks.rules = RULES_TEXT
@@ -1292,7 +1293,7 @@ test('without a brief, the rules go in once, at the first prompt or tool result'
   expect(beside.at(-1)).toEqual([])
 })
 
-test('after a compaction the plugin did not shape, the note gives the brief back', async ($, on) => {
+test('after a compaction the plugin did not shape, the note gives the brief back', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   forks.usage = { context: { tokens: 90_000, breakdown: BREAKDOWN } }
   await $.tool.call({ tool: SET_BRIEF, context: 'Bundle 3 of 7; next: bundle 4.' })
@@ -1311,7 +1312,7 @@ test('after a compaction the plugin did not shape, the note gives the brief back
   expect(forks.notes.length).toBe(1)
 })
 
-test('an idle compaction, swapped in when the user returns, is noted beside that prompt', async ($, on) => {
+test('an idle compaction, swapped in when the user returns, is noted beside that prompt', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   on('tool.call', (_$, e) => (e.tool === 'Read' ? { result: 'file' } : { deny: 'unexpected' }))
@@ -1323,7 +1324,7 @@ test('an idle compaction, swapped in when the user returns, is noted beside that
   expect(forks.notes).toEqual([])
 })
 
-test("a subagent's compaction is noticed within a few of its tool calls", async ($, on) => {
+test("a subagent's compaction is noticed within a few of its tool calls", { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   on('tool.call', (_$, e) => (e.tool === 'Read' ? { result: 'file' } : { deny: 'unexpected' }))
   forks.head.sub1 = 'Scan module A.'
@@ -1374,7 +1375,7 @@ test('reminders changing in the opening message are not taken for a compaction',
   expect(forks.notes.join('') + seen.join('')).not.toContain('just compacted')
 })
 
-test("the plugin's own compaction does not switch off what makes up for a passed-over hook", { options: { grantCheck: 'trust' } }, async ($, on) => {
+test("the plugin's own compaction does not switch off what makes up for a passed-over hook", { options: { managed: 'on', grantCheck: 'trust' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   on('session.compact', () => ((forks.head[''] = SUMMARY + ' of the plugin compaction.'), { messages: MESSAGES }))
@@ -1397,7 +1398,7 @@ test("the plugin's own compaction does not switch off what makes up for a passed
   expect(beside.at(-1)!.join('')).toContain('may have lost your task brief')
 })
 
-test('right after a compaction the instructions go in again, with the brief given back', async ($, on) => {
+test('right after a compaction the instructions go in again, with the brief given back', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   forks.rules = RULES_TEXT
   const beside = prompts(on)
@@ -1423,7 +1424,7 @@ test('right after a compaction the instructions go in again, with the brief give
   expect(beside.at(-1)).toEqual([])
 })
 
-test('a typed /compact that shows only at a later check is still noted as typed', async ($, on) => {
+test('a typed /compact that shows only at a later check is still noted as typed', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   on('command.run', () => ({}))
@@ -1439,7 +1440,7 @@ test('a typed /compact that shows only at a later check is still noted as typed'
   expect(forks.toasts).toEqual([])
 })
 
-test('the whole view is read only when a compaction may have happened', async ($, on) => {
+test('the whole view is read only when a compaction may have happened', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   prompts(on)
   const user = { origin: { kind: 'user' } as PromptOrigin }
@@ -1459,7 +1460,7 @@ test('the whole view is read only when a compaction may have happened', async ($
 
 const RULES = ['## Always keep', '', '- Keep the module map.', ''].join('\n')
 
-test("a subagent's first tool call carries the rules and its skills, and a compaction brings them back with its brief", async ($, on) => {
+test("a subagent's first tool call carries the rules and its skills, and a compaction brings them back with its brief", { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   forks.rules = RULES
   on('tool.call', (_$, e) => (e.tool === 'Read' || e.tool === 'Skill' ? { result: 'ok' } : { deny: 'unexpected' }))
@@ -1479,7 +1480,7 @@ test("a subagent's first tool call carries the rules and its skills, and a compa
   expect(forks.notes).toEqual([])
 })
 
-test("a subagent's watch starts over once its run ends", async ($, on) => {
+test("a subagent's watch starts over once its run ends", { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   forks.rules = RULES
   on('tool.call', (_$, e) => (e.tool === 'Read' ?{ result: 'ok' } : { deny: 'unexpected' }))
@@ -1507,20 +1508,6 @@ test('where the hook runs, a typed /compact is left as typed and the hook adds t
   expect(seen.split('Keep the module map.').length - 1).toBe(1)
 })
 
-test('a typed /compact composed before the hook was seen is not composed again by it', async ($, on) => {
-  const forks = engine(on)
-  forks.rules = RULES
-  let typed = ''
-  let seen = ''
-  on('command.run', (_$, e) => ((typed = e.args), {}))
-  on('session.compact', (_$, e) => ((seen = e.instructions ?? ''), { messages: MESSAGES }))
-  await $.command.run({ command: 'compact', args: 'keep the plan' })
-  expect(typed).toContain('Keep the module map.')
-  // The hook turns out to run after all (a machine without managed settings).
-  await $.session.compact({ trigger: 'manual', instructions: typed, messages: MESSAGES })
-  expect(seen).toBe(typed)
-})
-
 test('a resumed session claims no compaction from its different opening message', async ($, on) => {
   const forks = engine(on)
   const session = sessions(on)
@@ -1535,7 +1522,7 @@ test('a resumed session claims no compaction from its different opening message'
   expect(forks.toasts).toEqual([])
 })
 
-test("a subagent whose conversation cannot be read gets the rules once, and no false compaction", async ($, on) => {
+test("a subagent whose conversation cannot be read gets the rules once, and no false compaction", { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   forks.rules = RULES
   on('tool.call', (_$, e) => (e.tool === 'Read' ? { result: 'ok' } : { deny: 'unexpected' }))
@@ -1582,7 +1569,7 @@ function windowEnv(forks: ReturnType<typeof engine>, on: On, tokens = 300_000) {
   return env
 }
 
-test('where the hook is passed over, compact writes its instructions with its own result and lowers the window a step later', { options: { grantCheck: 'trust' } }, async ($, on) => {
+test('where the hook is passed over, compact writes its instructions with its own result and lowers the window a step later', { options: { managed: 'on', grantCheck: 'trust' } }, async ($, on) => {
   const forks = engine(on)
   const env = windowEnv(forks, on)
   steps(on)
@@ -1714,25 +1701,13 @@ test('clear_tool_outputs with nothing worth clearing compacts nothing', async ($
   expect(call.result).toContain('Nothing to clear')
 })
 
-test('clear_tool_outputs is refused where the setup is organization-managed', { options: { managed: 'yes' } }, async ($, on) => {
+test('clear_tool_outputs is refused where the setup is organization-managed', { options: { managed: 'on' } }, async ($, on) => {
   engine(on)
   const call = await $.tool.call({ tool: CLEAR, reason: 'tidy' })
   expect(call.result).toContain('Call compact with `clear` instead')
 })
 
-test('managed settings found before the option is set: clearing is refused, not turned into a summary', async ($, on) => {
-  const forks = engine(on)
-  const env = windowEnv(forks, on)
-  forks.messages = TOOL_MSGS
-  on('settings.read', () => ({ value: { permissions: {} } }))
-  // Nothing happens, so there is nothing to ask about.
-  expect((await $.tool.check({ tool: CLEAR, input: { reason: 'tidy' } })).decision).toBe('allow')
-  const call = await $.tool.call({ tool: CLEAR, keep_recent: 1, reason: 'tidy' })
-  expect(call.result).toContain('Call compact with `clear` instead')
-  expect(env.value).toBeUndefined()
-})
-
-test('managed settings, but the hook is known to run: clearing goes ahead', async ($, on) => {
+test('managed settings found, with the option off: clearing goes ahead', async ($, on) => {
   const forks = engine(on)
   const env = windowEnv(forks, on)
   on('settings.read', () => ({ value: { permissions: {} } }))
@@ -1744,9 +1719,9 @@ test('managed settings, but the hook is known to run: clearing goes ahead', asyn
   expect(env.value).toBeDefined()
 })
 
-test('without the hook known to run, clearing asks like compact', async ($, on) => {
+test('with the option off, clearing is allowed without asking', async ($, on) => {
   engine(on)
-  expect((await $.tool.check({ tool: CLEAR, input: { reason: 'tidy' } })).decision).toBe('ask')
+  expect((await $.tool.check({ tool: CLEAR, input: { reason: 'tidy' } })).decision).toBe('allow')
 })
 
 test("compact with clear stubs the outputs the summarizer reads, and tells it to leave them out", { options: { grantCheck: 'trust' } }, async ($, on) => {
@@ -2012,7 +1987,7 @@ test('a request with fewer messages shows the compaction where nothing else did'
   expect((await $.tool.call(READ)).context?.join('') ?? '').toContain('The conversation was just compacted.')
 })
 
-test('a lowered window lapses at the step after next, and Claude is told it runs as the next turn starts', { options: { grantCheck: 'trust' } }, async ($, on) => {
+test('a lowered window lapses at the step after next, and Claude is told it runs as the next turn starts', { options: { managed: 'on', grantCheck: 'trust' } }, async ($, on) => {
   const forks = engine(on)
   const env = windowEnv(forks, on)
   steps(on)
@@ -2040,7 +2015,7 @@ test('the turn.step backstop alone puts a lowered window back', { options: { gra
   expect(env.value).toBeUndefined()
 })
 
-test('where the hook is passed over and the turn ends before the next step, the next turn\'s first request compacts', { options: { grantCheck: 'trust' } }, async ($, on) => {
+test('where the hook is passed over and the turn ends before the next step, the next turn\'s first request compacts', { options: { managed: 'on', grantCheck: 'trust' } }, async ($, on) => {
   const forks = engine(on)
   const env = windowEnv(forks, on)
   const ran: string[] = []
@@ -2238,7 +2213,7 @@ function bigRead(on: On, size: number) {
   on('tool.call', { tool: 'Read' }, () => ({ result: 'x'.repeat(size) }))
 }
 
-test('where autocompact cannot be switched off, a brief saved in a step that reaches the threshold raises the window for one request', async ($, on) => {
+test('where autocompact cannot be switched off, a brief saved in a step that reaches the threshold raises the window for one request', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const env = deferEnv(forks, on, { tokens: 455_000, window: 500_000, source: 'settings', off: false })
   bigRead(on, 30_000)
@@ -2261,7 +2236,7 @@ test('where autocompact cannot be switched off, a brief saved in a step that rea
   ])
 })
 
-test("where the window is the model's own limit, autocompact is switched off for one request", async ($, on) => {
+test("where the window is the model's own limit, autocompact is switched off for one request", { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const env = deferEnv(forks, on, { tokens: 158_000, window: 200_000, source: 'auto' })
   bigRead(on, 30_000)
@@ -2279,7 +2254,7 @@ test("where the window is the model's own limit, autocompact is switched off for
   expect(env.vars.DISABLE_AUTO_COMPACT).toBeUndefined()
 })
 
-test('with no room under the limit nothing is put off, and the note after the compaction says the brief missed it', async ($, on) => {
+test('with no room under the limit nothing is put off, and the note after the compaction says the brief missed it', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   const fill = { tokens: 192_000, window: 200_000, source: 'auto' }
@@ -2299,7 +2274,7 @@ test('with no room under the limit nothing is put off, and the note after the co
   expect(note).toContain('it kept out of the summary')
 })
 
-test('a miss whose step brought no compaction is forgotten', async ($, on) => {
+test('a miss whose step brought no compaction is forgotten', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const beside = prompts(on)
   const fill = { tokens: 192_000, window: 200_000, source: 'auto' }
@@ -2319,7 +2294,7 @@ test('a miss whose step brought no compaction is forgotten', async ($, on) => {
   expect(note).not.toContain('it kept out of the summary')
 })
 
-test('a set window is put off by switching autocompact off first, with no estimate of the step needed', async ($, on) => {
+test('a set window is put off by switching autocompact off first, with no estimate of the step needed', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const env = deferEnv(forks, on, { tokens: 455_000, window: 500_000, source: 'settings' })
   bigRead(on, 30_000)
@@ -2332,7 +2307,7 @@ test('a set window is put off by switching autocompact off first, with no estima
   expect(env.vars.DISABLE_AUTO_COMPACT).toBeUndefined()
 })
 
-test('a note beside a prompt puts that turn\'s first request off, and its first step puts it back', async ($, on) => {
+test('a note beside a prompt puts that turn\'s first request off, and its first step puts it back', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   forks.rules = RULES_TEXT
   prompts(on)
@@ -2371,7 +2346,7 @@ test('changing the window to one close to the limit warns at the next prompt, on
   expect(forks.toasts.filter(t => t.includes('autocompact window')).length).toBe(1)
 })
 
-test('a process that finds these instructions in the conversation already writes no copy and puts nothing off', async ($, on) => {
+test('a process that finds these instructions in the conversation already writes no copy and puts nothing off', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   forks.rules = RULES_TEXT
   const env = deferEnv(forks, on, { tokens: 120_000, window: 200_000, source: 'auto' })
@@ -2394,12 +2369,12 @@ test('a process that finds these instructions in the conversation already writes
   expect(env.vars.DISABLE_AUTO_COMPACT).toBe('1')
 })
 
-test('told the setup is organization-managed, the plugin leaves out the hooks that would be passed over', { options: { managed: 'yes' } }, async ($, on) => {
+test('told the setup is organization-managed, the plugin leaves out the hooks that would be passed over', { options: { managed: 'on' } }, async ($, on) => {
   const forks = engine(on)
   const env = windowEnv(forks, on)
   steps(on)
   on('session.compact', () => ({ messages: MESSAGES }))
-  // Its hook would have marked the hook as running; left out, the compact call keeps the workaround.
+  // The hook is left out, so the compact call takes the workaround.
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
   await $.skill.prompt(SKILL_GRANT)
   await step($, 0, 40)
@@ -2409,7 +2384,8 @@ test('told the setup is organization-managed, the plugin leaves out the hooks th
 })
 
 test('the organization notice, and the plugin finding its own installed id to set its option', () => {
-  expect(ORG_NOTICE).toContain('managed by an organization')
+  expect(ORG_NOTICE).toContain('turned its Organization-managed option on')
+  expect(ORG_NOTICE).toContain('turn the option off')
   const list = JSON.stringify([
     { id: 'canva@synced', installPath: 'C:\\Users\\a\\.claude\\plugins\\synced\\canva' },
     { id: 'smart-compact@smart-compact', installPath: 'C:\\Users\\a\\.claude\\plugins\\cache\\smart-compact\\smart-compact\\0.9.0' },
@@ -2419,4 +2395,99 @@ test('the organization notice, and the plugin finding its own installed id to se
   // A copy loaded from a folder of its own is no installed plugin: nothing to set.
   expect(ownPluginId(list, 'C:/Users/a/IdeaProjects/smart-compact')).toBeUndefined()
   expect(ownPluginId('not json', 'x')).toBeUndefined()
+})
+
+// A session start, as the engine raises it.
+const start = ($: Engine) => $.session.start({ cwd: 'C:\\work\\proj', surface: null, isInteractive: true })
+
+// Managed settings, and what `claude plugin list` and `claude plugin configure` answer; returns
+// every argv and stdin run. `installed`: the list holds this copy, at the folder the plugin under
+// test runs from, which a first start under another session id reads from the plugin's debug line.
+async function managedCli($: Engine, on: On, forks: ReturnType<typeof engine>, session: { id: string }, installed = true, exitCode = 0) {
+  const world = { root: undefined as string | undefined, ran: [] as { argv: readonly string[]; stdin?: string }[] }
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('settings.read', () => ({ value: { channelsEnabled: true } }))
+  on('process.run', (_$, e) => {
+    world.ran.push({ argv: e.argv, stdin: (e.init as { stdin?: string } | undefined)?.stdin })
+    const list = world.root === undefined ? [] : [{ id: 'smart-compact@smart-compact', installPath: world.root }]
+    return { value: e.argv[2] === 'list' ? { exitCode: 0, stdout: JSON.stringify(list), stderr: '' } : { exitCode, stdout: '', stderr: 'no' } }
+  })
+  if (!installed) return world.ran
+  const id = session.id
+  session.id = 'probe'
+  await start($)
+  world.root = /not an installed plugin \((.+?)\);/.exec(forks.logs.join('\n'))?.[1]
+  expect(world.root).toBeDefined()
+  session.id = id
+  world.ran.length = 0
+  return world.ran
+}
+
+test('managed settings found with the option off: the plugin turns it on once, says so, and never again', async ($, on) => {
+  const forks = engine(on)
+  const session = sessions(on)
+  const ran = await managedCli($, on, forks, session)
+  await start($)
+  expect(ran.map(r => r.argv[2])).toEqual(['list', 'configure'])
+  expect(ran[1]!.argv).toContain('smart-compact@smart-compact')
+  expect(ran[1]!.stdin).toBe('{"managed":"on"}')
+  expect(forks.toasts).toEqual([ORG_NOTICE])
+  // The user turned it back off: later sessions leave it off, and say nothing.
+  session.id = 'B'
+  await start($)
+  expect(ran).toHaveLength(2)
+  expect(forks.toasts).toHaveLength(1)
+})
+
+test('without managed settings, nothing is set and nothing is said', async ($, on) => {
+  const forks = engine(on)
+  sessions(on)
+  const ran: unknown[] = []
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('process.run', (_$, e) => (ran.push(e.argv), { value: { exitCode: 0, stdout: '[]', stderr: '' } }))
+  await start($)
+  expect(ran).toEqual([])
+  expect(forks.toasts).toEqual([])
+})
+
+test('with the option on already, managed settings change nothing', { options: { managed: 'on' } }, async ($, on) => {
+  const forks = engine(on)
+  const ran = await managedCli($, on, forks, sessions(on), false)
+  await start($)
+  expect(ran).toEqual([])
+  expect(forks.toasts).toEqual([])
+})
+
+test('a failed try to turn the option on is silent, and tried again in the next session only', async ($, on) => {
+  const forks = engine(on)
+  const session = sessions(on)
+  const ran = await managedCli($, on, forks, session, true, 1)
+  await start($)
+  await start($)
+  expect(ran.map(r => r.argv[2])).toEqual(['list', 'configure'])
+  expect(forks.toasts).toEqual([])
+  session.id = 'B'
+  await start($)
+  expect(ran).toHaveLength(4)
+})
+
+test('a copy loaded from a folder is no installed plugin: its option is left alone', async ($, on) => {
+  const forks = engine(on)
+  const ran = await managedCli($, on, forks, sessions(on), false)
+  await start($)
+  expect(ran.map(r => r.argv[2])).toEqual(['list'])
+  expect(forks.toasts).toEqual([])
+})
+
+test('with the option off, nothing is written into the conversation and a typed /compact is left as typed', async ($, on) => {
+  const forks = engine(on)
+  forks.rules = RULES
+  let typed = ''
+  on('command.run', (_$, e) => ((typed = e.args), {}))
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  await $.prompt.submit({ text: 'start', origin: { kind: 'composer' } })
+  await $.command.run({ command: 'compact', args: 'keep the plan' })
+  await $.turn.complete(TURN)
+  expect(typed).toBe('keep the plan')
+  expect(forks.notes).toEqual([])
 })
